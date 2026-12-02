@@ -69,3 +69,71 @@ The initial 24-step horizon and 0.02 temperature yielded 1/10 successes and
 0.0791 m mean final distance. The frozen defaults yielded 7/10 successes and
 0.0501 m mean final distance, with a 1.745 ms median and 1.814 ms p95 planning
 latency across the 2,000 calls in a sequential run.
+
+## Run the held-out MPPI benchmark
+
+Run from the repository root with the virtual environment activated. This
+command distributes the six conditions across six workers.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -u -m mpc_baseline.benchmark \
+  --workers 6 --output-dir results/mpc-baseline
+```
+
+The full benchmark runs 900 episodes, with 50 held-out reset seeds (1000–1049)
+and three independent planner RNG groups (0–2) in each condition. Each episode
+starts a fresh environment with its reset seed and a fresh planner with the
+frozen evaluator defaults above. The benchmark derives the planner seed from
+`SeedSequence([reset_seed, planner_group])`. Each seed pair repeats across
+nominal, cube mass at 0.5×, 2×, and 4×, and cube geom friction at 0.5× and 2×.
+A mass change scales the cube's inertia by the same factor. A friction change
+scales all three cube geom friction coefficients.
+
+The output directory contains the following files.
+
+- `episodes.csv` records each condition, reset seed, planner group and seed,
+  success, final cube-to-goal distance in meters, and planner p50 and p95 in
+  milliseconds.
+- `planning_times.npz` stores `planning_times_s` with one row per CSV row and
+  200 columns for the planner calls in that episode.
+- `summary.json` gives per-condition success rate, mean final distance, pooled
+  planner p50 and p95, and the number of planner calls above 50 ms, the 20 Hz
+  control period. The timings measure planner calls under the configured worker
+  load. Use `--workers 1` to run conditions sequentially.
+- `config.json` records planner settings, seeds, software versions, and a
+  scripted contact probe at reset seed 1000 for each condition. The probe
+  verifies the applied cube mass, inertia, and geom friction, and records the
+  active contact dimension and friction vector for the cube against the table
+  and each finger pad. For dimension 3, the vector's first two entries are the
+  sliding coefficients. The probe runs before timed episodes. MuJoCo combines
+  the two geoms' properties at each contact, so scaling cube geom friction can
+  leave the observed contact friction unchanged.
+
+For a six-episode smoke run, use a separate output directory.
+
+```bash
+OPENBLAS_NUM_THREADS=1 python -m mpc_baseline.benchmark --episodes 1 --planner-groups 1 \
+  --output-dir /tmp/mpc-baseline-smoke
+```
+
+### Recorded run
+
+The 900-episode run used six workers on CPU cores 0–5 (`taskset -c 0-5`)
+and one OpenBLAS thread per process. All 180,000 planner calls finished within
+the 50 ms control period.
+
+| Condition | Successes | Mean final distance (m) | Planner p50 (ms) | Planner p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Nominal | 65/150 | 0.0776 | 1.821 | 2.082 |
+| Cube mass 0.5× | 67/150 | 0.0794 | 1.789 | 2.078 |
+| Cube mass 2× | 63/150 | 0.0739 | 1.804 | 2.004 |
+| Cube mass 4× | 71/150 | 0.0691 | 1.803 | 2.044 |
+| Cube geom friction 0.5× | 65/150 | 0.0776 | 1.808 | 2.076 |
+| Cube geom friction 2× | 70/150 | 0.0617 | 1.791 | 2.011 |
+
+The scripted probe observed contact dimension 3 for the table and both finger
+pads in all six conditions. The measured sliding coefficient was 2.0 at each pad
+in every condition. The table coefficient was 1.0 for nominal, all mass
+conditions, and 0.5× cube geom friction. It rose to 2.0 at 2× cube geom friction.
+The 0.5× friction condition also reproduced the nominal success flag and final
+distance for every seed pair.

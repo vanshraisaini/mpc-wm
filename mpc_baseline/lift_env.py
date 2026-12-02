@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from functools import partial
 
+import mujoco
 import numpy as np
 import robosuite
 
@@ -26,7 +27,7 @@ class LiftState:
 class LiftEnv:
     """! Headless Panda Lift with normalized [dx, dy, dz, gripper] actions in [-1, 1]."""
 
-    def __init__(self, seed: int):
+    def __init__(self, seed: int, *, cube_mass_scale: float = 1.0, cube_friction_scale: float = 1.0):
         arm = robosuite.load_part_controller_config(default_controller="OSC_POSITION")
         arm.update(
             input_type="delta",
@@ -49,6 +50,14 @@ class LiftEnv:
             hard_reset=False,
             seed=seed,
         )
+        self._cube_mass_scale = cube_mass_scale
+        self._cube_friction_scale = cube_friction_scale
+        model = self._env.sim.model._model
+        self._cube_body_id = self._env.cube_body_id
+        self._cube_geom_id = model.geom(self._env.cube.contact_geoms[0]).id
+        self._nominal_cube_mass = model.body_mass[self._cube_body_id]
+        self._nominal_cube_inertia = model.body_inertia[self._cube_body_id].copy()
+        self._nominal_cube_friction = model.geom_friction[self._cube_geom_id].copy()
 
     @property
     def action_spec(self) -> tuple[np.ndarray, np.ndarray]:
@@ -56,6 +65,7 @@ class LiftEnv:
 
     def reset(self) -> tuple[LiftState, np.ndarray]:
         """! Resample the cube and return the measured state and episode goal xyz (m)."""
+        self._apply_cube_scales()
         obs = self._env.reset()
         arm = self._env.robots[0].part_controllers["right"]
         arm.update(force=True)
@@ -68,6 +78,17 @@ class LiftEnv:
         goal = state.cube_pos.copy()
         goal[2] = self._env.table_offset[2] + GOAL_HEIGHT_M
         return state, goal
+
+    def _apply_cube_scales(self) -> None:
+        model = self._env.sim.model._model
+        body = self._cube_body_id
+        mass = self._nominal_cube_mass * self._cube_mass_scale
+        if model.body_mass[body] != mass:
+            model.body_mass[body] = mass
+            model.body_inertia[body] = self._nominal_cube_inertia * self._cube_mass_scale
+            # Recompute model constants without changing the live simulation data.
+            mujoco.mj_setConst(model, mujoco.MjData(model))
+        model.geom_friction[self._cube_geom_id] = self._nominal_cube_friction * self._cube_friction_scale
 
     def step(self, action: np.ndarray) -> LiftState:
         """! Step at 20 Hz with xyz deltas of up to 0.05 m per axis, -1 open, +1 close."""
