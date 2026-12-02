@@ -1,12 +1,14 @@
 import argparse
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from time import perf_counter
 
 import numpy as np
 
 from mpc_baseline.analytical import AnalyticalLiftModel
-from mpc_baseline.lift_env import HORIZON, LiftEnv, LiftState, LiftSuccess
+from mpc_baseline.lift_env import CONTROL_FREQ, HORIZON, LiftEnv, LiftState, LiftSuccess
 from mpc_baseline.mppi import MPPI
 from mpc_baseline.scripted import ScriptedLiftPolicy
 
@@ -39,11 +41,17 @@ class EpisodeResult:
 
 
 def evaluate_episode(
-    env: LiftEnv, policy: Callable[[LiftState, np.ndarray], np.ndarray]
+    env: LiftEnv,
+    policy: Callable[[LiftState, np.ndarray], np.ndarray],
+    *,
+    on_step: Callable[[], None] | None = None,
 ) -> EpisodeResult:
-    """! Run a full 200-step episode and report success and final cube-to-goal distance (m)."""
+    """! Run a full 200-step episode and report success and final cube-to-goal distance (m).
+
+    The optional on_step callback runs after each simulation step.
+    """
     state, goal = env.reset()
-    return _run_episode(env, state, goal, lambda state: policy(state, goal))
+    return _run_episode(env, state, goal, lambda state: policy(state, goal), on_step=on_step)
 
 
 def evaluate_mppi_episode(
@@ -51,10 +59,12 @@ def evaluate_mppi_episode(
     *,
     planner_seed: int,
     config: MPPIConfig = DEFAULT_MPPI_CONFIG,
+    on_step: Callable[[], None] | None = None,
 ) -> EpisodeResult:
     """! Reset env and run a closed-loop episode with a fresh, independently seeded planner.
 
-    Returns one planning duration (s) per control step and leaves env open for the caller.
+    Returns one planning duration (s) per control step. The optional on_step callback
+    runs outside the planner timer, after each simulation step.
     """
     state, goal = env.reset()
     model = AnalyticalLiftModel(
@@ -71,7 +81,8 @@ def evaluate_mppi_episode(
     )
     score_sequences = model.score_sequences
     return _run_episode(
-        env, state, goal, lambda state: planner.plan(state, score_sequences), time_planning=True
+        env, state, goal, lambda state: planner.plan(state, score_sequences),
+        time_planning=True, on_step=on_step,
     )
 
 
@@ -82,6 +93,7 @@ def _run_episode(
     action_for_state: Callable[[LiftState], np.ndarray],
     *,
     time_planning: bool = False,
+    on_step: Callable[[], None] | None = None,
 ) -> EpisodeResult:
     success = LiftSuccess(goal[2])
     planning_times = []
@@ -93,6 +105,8 @@ def _run_episode(
             planning_times.append(perf_counter() - started_at)
         state = env.step(action)
         success.update(state.cube_pos[2], state.grasped)
+        if on_step is not None:
+            on_step()
     return EpisodeResult(
         success.succeeded, float(np.linalg.norm(state.cube_pos - goal)), tuple(planning_times)
     )
@@ -106,6 +120,11 @@ def main() -> None:
     parser.add_argument(
         "--planner-seed", type=int, default=0, help="Starting MPPI seed, incremented each episode."
     )
+    parser.add_argument("--video-dir", type=Path, help="Save one MP4 per episode to this directory.")
+    parser.add_argument(
+        "--camera", choices=("sideview", "agentview", "frontview"), default="sideview",
+        help="Camera for MP4 export (default: sideview).",
+    )
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be positive")
@@ -114,7 +133,12 @@ def main() -> None:
     if args.planner_seed < 0:
         parser.error("--planner-seed must be nonnegative")
 
-    env = LiftEnv(args.seed)
+    if args.video_dir is not None:
+        from imageio.v2 import get_writer
+
+        args.video_dir.mkdir(parents=True, exist_ok=True)
+
+    env = LiftEnv(args.seed, offscreen=args.video_dir is not None)
     try:
         rng = np.random.default_rng(args.seed)
         low, high = env.action_spec
@@ -124,11 +148,29 @@ def main() -> None:
 
         results = []
         for episode in range(1, args.episodes + 1):
-            if args.policy == "mppi":
-                result = evaluate_mppi_episode(env, planner_seed=args.planner_seed + episode - 1)
-            else:
-                policy = ScriptedLiftPolicy() if args.policy == "scripted" else random_action
-                result = evaluate_episode(env, policy)
+            planner_seed = args.planner_seed + episode - 1
+            video_path = None
+            on_step = None
+            with ExitStack() as resources:
+                if args.video_dir is not None:
+                    name = f"{args.policy}-seed-{args.seed}"
+                    if args.policy == "mppi":
+                        name += f"-planner-{planner_seed}"
+                    video_path = args.video_dir / f"{name}-episode-{episode:03d}.mp4"
+                    writer = resources.enter_context(
+                        get_writer(video_path, fps=CONTROL_FREQ, output_params=["-movflags", "+faststart"])
+                    )
+
+                    def record_frame() -> None:
+                        writer.append_data(env.render_frame(args.camera))
+
+                    on_step = record_frame
+
+                if args.policy == "mppi":
+                    result = evaluate_mppi_episode(env, planner_seed=planner_seed, on_step=on_step)
+                else:
+                    policy = ScriptedLiftPolicy() if args.policy == "scripted" else random_action
+                    result = evaluate_episode(env, policy, on_step=on_step)
             results.append(result)
             summary = (
                 f"Episode {episode}/{args.episodes}  success={result.success}  "
@@ -138,6 +180,8 @@ def main() -> None:
                 median_ms = 1000.0 * np.median(result.planning_times_s)
                 summary += f"  median_planning_time={median_ms:.3f} ms"
             print(summary)
+            if video_path is not None:
+                print(f"Saved video to {video_path}")
     finally:
         env.close()
 

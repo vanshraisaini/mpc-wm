@@ -27,6 +27,13 @@ class TestEvaluateMPPI(unittest.TestCase):
             return states[step_index - 1]
 
         env.step.side_effect = simulator_step
+        captured_steps = []
+
+        def capture_frame():
+            nonlocal clock
+            captured_steps.append(step_index)
+            clock += 5
+
         with (
             patch("mpc_baseline.evaluate.AnalyticalLiftModel") as model_type,
             patch("mpc_baseline.evaluate.MPPI") as planner_type,
@@ -40,10 +47,11 @@ class TestEvaluateMPPI(unittest.TestCase):
                 return action
 
             planner_type.return_value.plan.side_effect = plan
-            result = evaluate_mppi_episode(env, planner_seed=13)
+            result = evaluate_mppi_episode(env, planner_seed=13, on_step=capture_frame)
 
         env.reset.assert_called_once_with()
         self.assertEqual(env.step.call_count, HORIZON)
+        self.assertEqual(captured_steps, list(range(1, HORIZON + 1)))
         planner_type.assert_called_once()
         self.assertEqual(planner_type.call_args.kwargs["seed"], 13)
         model_type.assert_called_once()

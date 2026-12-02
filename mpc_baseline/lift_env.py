@@ -27,7 +27,14 @@ class LiftState:
 class LiftEnv:
     """! Headless Panda Lift with normalized [dx, dy, dz, gripper] actions in [-1, 1]."""
 
-    def __init__(self, seed: int, *, cube_mass_scale: float = 1.0, cube_friction_scale: float = 1.0):
+    def __init__(
+        self,
+        seed: int,
+        *,
+        cube_mass_scale: float = 1.0,
+        cube_friction_scale: float = 1.0,
+        offscreen: bool = False,
+    ):
         arm = robosuite.load_part_controller_config(default_controller="OSC_POSITION")
         arm.update(
             input_type="delta",
@@ -43,7 +50,7 @@ class LiftEnv:
             controller_configs={"type": "BASIC", "body_parts": {"right": arm}},
             initialization_noise=None,
             has_renderer=False,
-            has_offscreen_renderer=False,
+            has_offscreen_renderer=offscreen,
             use_camera_obs=False,
             control_freq=CONTROL_FREQ,
             horizon=HORIZON,
@@ -94,6 +101,11 @@ class LiftEnv:
         """! Step at 20 Hz with xyz deltas of up to 0.05 m per axis, -1 open, +1 close."""
         obs, _, _, _ = self._env.step(action)
         return self._measure(obs)
+
+    def render_frame(self, camera: str) -> np.ndarray:
+        """! Render an RGB frame of shape (480, 640, 3) with offscreen enabled."""
+        frame = self._env.sim.render(width=640, height=480, camera_name=camera)
+        return frame[::-1].copy()  # OpenGL uses a bottom-left image origin.
 
     def close(self) -> None:
         self._env.close()

@@ -70,6 +70,22 @@ The initial 24-step horizon and 0.02 temperature yielded 1/10 successes and
 0.0501 m mean final distance, with a 1.745 ms median and 1.814 ms p95 planning
 latency across the 2,000 calls in a sequential run.
 
+### Export videos
+
+Use `--video-dir` with any evaluator policy to save a 10-second MP4 for each
+episode. The default side view shows the gripper and cube as they move above
+the table. You can select `agentview` or `frontview` with `--camera`.
+
+```bash
+python -m mpc_baseline.evaluate --policy mppi --seed 0 --planner-seed 0 \
+  --video-dir results/mpc-baseline/videos
+```
+
+Recording uses the simulator's offscreen renderer and the installed ImageIO
+FFmpeg package. Use `MUJOCO_GL=egl` on a Linux machine with an EGL backend if
+needed. Each video has 200 frames at 20 fps. Planning latency excludes rendering
+and encoding.
+
 ## Run the held-out MPPI benchmark
 
 Run from the repository root with the virtual environment activated. This
