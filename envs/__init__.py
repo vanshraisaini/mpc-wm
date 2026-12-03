@@ -12,6 +12,7 @@ from envs.base import EnvSpec
 
 _REGISTRY = {
     "panda_lift": "envs.panda_lift:SPEC",
+    "pick_place_can": "envs.pick_place_can:SPEC",
 }
 
 

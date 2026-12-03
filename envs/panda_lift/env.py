@@ -1,14 +1,20 @@
 from dataclasses import dataclass, field
-from functools import partial
 
 import mujoco
 import numpy as np
-import robosuite
+
+from envs.robosuite_common import (
+    DELTA_SCALE_M,
+    gripper_opening,
+    hold_orientation_after_reset,
+    is_grasping,
+    make_panda_osc_env,
+    step_displacement,
+)
 
 
 CONTROL_FREQ = 20
 HORIZON = 200
-DELTA_SCALE_M = 0.05
 GOAL_HEIGHT_M = 0.10
 HEIGHT_TOLERANCE_M = 0.02
 SUCCESS_STEPS = 10
@@ -48,27 +54,8 @@ class LiftEnv:
         cube_friction_scale: float = 1.0,
         offscreen: bool = False,
     ):
-        arm = robosuite.load_part_controller_config(default_controller="OSC_POSITION")
-        arm.update(
-            input_type="delta",
-            input_ref_frame="world",
-            impedance_mode="fixed",
-            output_min=[-DELTA_SCALE_M] * 3,
-            output_max=[DELTA_SCALE_M] * 3,
-            gripper={"type": "GRIP"},
-        )
-        self._env = robosuite.make(
-            "Lift",
-            robots="Panda",
-            controller_configs={"type": "BASIC", "body_parts": {"right": arm}},
-            initialization_noise=None,
-            has_renderer=False,
-            has_offscreen_renderer=offscreen,
-            use_camera_obs=False,
-            control_freq=CONTROL_FREQ,
-            horizon=HORIZON,
-            hard_reset=False,
-            seed=seed,
+        self._env = make_panda_osc_env(
+            "Lift", seed, control_freq=CONTROL_FREQ, horizon=HORIZON, offscreen=offscreen
         )
         self._cube_mass_scale = cube_mass_scale
         self._cube_friction_scale = cube_friction_scale
@@ -88,12 +75,7 @@ class LiftEnv:
         """! Resample the cube and return the measured state and episode goal xyz (m)."""
         self._apply_cube_scales()
         obs = self._env.reset()
-        arm = self._env.robots[0].part_controllers["right"]
-        arm.update(force=True)
-        # In robosuite 1.5.2, desired mode holds orientation for OSC_POSITION.
-        # Use achieved mode for translation so each delta starts at the measured site.
-        arm.reset_goal(goal_update_mode="desired")
-        arm.compute_goal_pos = partial(arm.compute_goal_pos, goal_update_mode="achieved")
+        hold_orientation_after_reset(self._env)
 
         self._prev_ee_pos = None
         state = self._measure(obs)
@@ -133,15 +115,14 @@ class LiftEnv:
         self._env.close()
 
     def _measure(self, obs: dict) -> LiftState:
-        finger_pos = obs["robot0_gripper_qpos"]
         ee_pos = obs["robot0_eef_pos"].copy()
-        ee_vel = np.zeros(3) if self._prev_ee_pos is None else ee_pos - self._prev_ee_pos
+        ee_vel = step_displacement(ee_pos, self._prev_ee_pos)
         self._prev_ee_pos = ee_pos
         return LiftState(
             ee_pos=obs["robot0_eef_pos"],
             cube_pos=obs["cube_pos"],
-            gripper_opening=float(finger_pos[0] - finger_pos[1]),
-            grasped=self._env._check_grasp(self._env.robots[0].gripper["right"], self._env.cube),
+            gripper_opening=gripper_opening(obs),
+            grasped=is_grasping(self._env, self._env.cube),
             ee_vel=ee_vel,
         )
 

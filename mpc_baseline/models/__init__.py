@@ -11,6 +11,7 @@ from mpc_baseline.models.base import CostModel, MPCSetup
 
 _REGISTRY = {
     "panda_lift": "mpc_baseline.models.panda_lift:MPC_SETUP",
+    "pick_place_can": "mpc_baseline.models.pick_place_can:MPC_SETUP",
 }
 
 
