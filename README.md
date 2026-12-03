@@ -16,6 +16,70 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
+## Code layout
+
+The repository has one folder per project. Environments live in their own
+folder at the root so that the MPC baseline and the world-model project can
+share them. `envs/` does not import from either project.
+
+```
+envs/                  Shared environments, independent of any controller
+  base.py              Interfaces: ControlEnv, State, SuccessTracker, EnvSpec, Condition
+  __init__.py          Registry: get_spec(name), env_names()
+  rollout.py           run_episode and Transition: the closed-loop episode runner
+  policies.py          random and scripted policies for any environment
+  panda_lift/          One package per environment
+    env.py             LiftEnv, LiftState, LiftSuccess
+    scripted.py        ScriptedLiftPolicy, a hand-written reference policy
+    conditions.py      Benchmark conditions and the contact probe
+    __init__.py        SPEC, the environment's EnvSpec
+mpc_baseline/          MPPI model-predictive control
+  planners/mppi.py     MPPI and MPPIConfig, independent of any environment
+  models/
+    base.py            CostModel interface and MPCSetup
+    __init__.py        Registry: get_mpc_setup(env_name), mpc_env_names()
+    panda_lift.py      AnalyticalLiftModel and the tuned MPC_SETUP for Panda Lift
+  policy.py            mppi_policy: MPPI as a policy for run_episode
+  benchmark.py         The paired, held-out MPPI benchmark engine
+scripts/               Command-line entry points, run as `python -m scripts.<name>`
+tests/                 Unit tests, run with `python -m pytest tests`
+```
+
+Every script takes `--env`, which defaults to `panda_lift`.
+
+### Add an environment
+
+1. Create `envs/<name>/` with an env class that satisfies `ControlEnv`. It
+   needs `reset()`, `step(action)`, `action_spec` with actions normalized to
+   [-1, 1], `success_tracker(goal)`, `goal_distance(state, goal)`,
+   `render_frame(camera)`, `close()`, and the `control_freq`, `episode_steps`,
+   and `cameras` attributes. Its state type needs an `as_array()` method.
+2. Define `SPEC = EnvSpec(...)` in the package's `__init__.py`, optionally
+   with a scripted policy, benchmark conditions, and diagnostics. Add one line
+   to `_REGISTRY` in `envs/__init__.py`. The random and scripted policies now
+   work through `scripts.evaluate`.
+3. To plan in it with MPPI, write `mpc_baseline/models/<name>.py` with a cost
+   model that has `score_sequences(state, actions) -> costs` for actions of
+   shape (K, H, action_dim), and an `MPC_SETUP = MPCSetup(...)`. The setup's
+   `MPPIConfig` declares the action layout: per-dimension noise, binary
+   dimensions, and the rest action. Add one line to `_REGISTRY` in
+   `mpc_baseline/models/__init__.py`. `tests/test_mpc_setups.py` checks that
+   each setup matches its environment's action space.
+
+Both registries import lazily, so one environment's simulator dependencies
+load only when that environment is used.
+
+### Using the environments from another project
+
+A world-model project in its own root folder can import `envs` the same way.
+`get_spec(name).make_env(seed)` builds an environment, `State.as_array()` gives
+a flat vector for each state, and `render_frame` gives images.
+`envs.rollout.run_episode(env, make_policy, on_step=...)` passes each
+`Transition(state, action, next_state)` to a callback, which can record a
+training dataset from any policy. A learned model can also plan with MPPI
+through an `MPCSetup` whose `make_model` returns an object with
+`score_sequences`.
+
 ## Run the random-action demo
 
 `scripts/random_action.py` creates a robosuite `Lift` environment with a Panda arm and runs 1000 steps of uniformly random actions, rendering the simulation in a window and printing the reward every 100 steps.
@@ -32,9 +96,9 @@ The script opens an on-screen viewer (`has_renderer=True`), so it needs a displa
 With the environment from Setup activated, run a policy from the repository root.
 
 ```bash
-python -m mpc_baseline.evaluate --policy random --episodes 3 --seed 0
-python -m mpc_baseline.evaluate --policy scripted --episodes 3 --seed 0
-python -m mpc_baseline.evaluate --policy mppi --episodes 3 --seed 0 --planner-seed 0
+python -m scripts.evaluate --env panda_lift --policy random --episodes 3 --seed 0
+python -m scripts.evaluate --env panda_lift --policy scripted --episodes 3 --seed 0
+python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 --seed 0 --planner-seed 0
 ```
 
 Each episode samples a cube placement and runs for 200 steps at 20 Hz. The
@@ -57,8 +121,8 @@ and updating the plan. Each episode starts a fresh planner using
 `--planner-seed` plus the zero-based episode index. `--seed` controls the
 simulator's reset stream.
 
-The frozen evaluator defaults use 1,024 samples, a 14-step horizon, temperature
-0.003, and normalized xyz and gripper noise scales of 0.45 and 1.25 with 0.85
+The Panda Lift MPC setup (`mpc_baseline/models/panda_lift.py`) uses 1,024 samples,
+a 14-step horizon, temperature 0.003, and normalized xyz and gripper noise scales of 0.45 and 1.25 with 0.85
 temporal correlation. The model uses approach and action cost weights of 1.0
 and 0.0001 and a grasp radius of 0.015 m.
 
@@ -92,8 +156,8 @@ episode. The default side view shows the gripper and cube as they move above
 the table. You can select `agentview` or `frontview` with `--camera`.
 
 ```bash
-python -m mpc_baseline.evaluate --policy mppi --seed 0 --planner-seed 0 \
-  --video-dir results/mpc-baseline/videos
+python -m scripts.evaluate --env panda_lift --policy mppi --seed 0 --planner-seed 0 \
+  --video-dir results/panda_lift/videos
 ```
 
 Recording uses the simulator's offscreen renderer and the installed ImageIO
@@ -107,14 +171,16 @@ Run from the repository root with the virtual environment activated. This
 command distributes the six conditions across six workers.
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -u -m mpc_baseline.benchmark \
-  --workers 6 --output-dir results/mpc-baseline
+PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -u -m scripts.benchmark \
+  --env panda_lift --workers 6
 ```
+
+Results go to `results/<env>/mppi-benchmark` unless you pass `--output-dir`.
 
 The full benchmark runs 900 episodes, with 50 held-out reset seeds (1000–1049)
 and three independent planner RNG groups (0–2) in each condition. Each episode
 starts a fresh environment with its reset seed and a fresh planner with the
-frozen evaluator defaults above. The benchmark derives the planner seed from
+Panda Lift MPC setup above. The benchmark derives the planner seed from
 `SeedSequence([reset_seed, planner_group])`. Each seed pair repeats across
 nominal, cube mass at 0.5×, 2×, and 4×, and cube geom friction at 0.5× and 2×.
 A mass change scales the cube's inertia by the same factor. A friction change
@@ -123,7 +189,8 @@ scales all three cube geom friction coefficients.
 The output directory contains the following files.
 
 - `episodes.csv` records each condition, reset seed, planner group and seed,
-  success, final cube-to-goal distance in meters, and planner p50 and p95 in
+  success, final goal distance (for Panda Lift, the cube-to-goal distance in
+  meters), and planner p50 and p95 in
   milliseconds.
 - `planning_times.npz` stores `planning_times_s` with one row per CSV row and
   200 columns for the planner calls in that episode.
@@ -131,8 +198,8 @@ The output directory contains the following files.
   planner p50 and p95, and the number of planner calls above 50 ms, the 20 Hz
   control period. The timings measure planner calls under the configured worker
   load. Use `--workers 1` to run conditions sequentially.
-- `config.json` records planner settings, seeds, software versions, and a
-  scripted contact probe at reset seed 1000 for each condition. The probe
+- `config.json` records the environment, planner and cost-model settings,
+  seeds, software versions, and, for Panda Lift, a scripted contact probe at reset seed 1000 for each condition. The probe
   verifies the applied cube mass, inertia, and geom friction, and records the
   active contact dimension and friction vector for the cube against the table
   and each finger pad. For dimension 3, the vector's first two entries are the
@@ -143,9 +210,23 @@ The output directory contains the following files.
 For a six-episode smoke run, use a separate output directory.
 
 ```bash
-OPENBLAS_NUM_THREADS=1 python -m mpc_baseline.benchmark --episodes 1 --planner-groups 1 \
-  --output-dir /tmp/mpc-baseline-smoke
+OPENBLAS_NUM_THREADS=1 python -m scripts.benchmark --env panda_lift --episodes 1 \
+  --planner-groups 1 --output-dir /tmp/mpc-baseline-smoke
 ```
+
+## Tune MPPI on development seeds
+
+`scripts/sweep_mppi.py` runs MPPI on a range of development reset seeds in
+parallel, each in a fresh environment with the planner seeded by the reset
+seed. `--set` overrides `MPPIConfig` fields and `--model` overrides cost-model
+arguments.
+
+```bash
+OPENBLAS_NUM_THREADS=1 python -m scripts.sweep_mppi --env panda_lift --seeds 0-20 \
+  --set horizon=20 temperature=0.001 --model grasp_radius=0.01
+```
+
+Keep tuning seeds apart from the benchmark's held-out seeds 1000–1049.
 
 ### Recorded run
 

@@ -1,6 +1,8 @@
 import numpy as np
 
-from mpc_baseline.lift_env import DELTA_SCALE_M, LiftState
+from envs.panda_lift.env import DELTA_SCALE_M, LiftState
+from mpc_baseline.models.base import MPCSetup
+from mpc_baseline.planners.mppi import MPPIConfig
 
 
 class AnalyticalLiftModel:
@@ -97,3 +99,19 @@ class AnalyticalLiftModel:
             )
 
         return costs
+
+
+MPC_SETUP = MPCSetup(
+    make_model=AnalyticalLiftModel,
+    model_kwargs={"alpha": 1.0, "beta": 1e-4, "grasp_radius": 0.015},
+    mppi=MPPIConfig(
+        # Actions are [dx, dy, dz, gripper]; the gripper is binary and starts open.
+        noise_scale=(0.45, 0.45, 0.45, 1.25),
+        rest_action=(0.0, 0.0, 0.0, -1.0),
+        binary_dims=(3,),
+        num_samples=1024,
+        horizon=14,
+        temperature=0.003,
+        correlation=0.85,
+    ),
+)

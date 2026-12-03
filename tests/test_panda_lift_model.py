@@ -2,8 +2,8 @@ import unittest
 
 import numpy as np
 
-from mpc_baseline.analytical import AnalyticalLiftModel
-from mpc_baseline.lift_env import LiftState
+from envs.panda_lift import LiftState
+from mpc_baseline.models.panda_lift import AnalyticalLiftModel
 
 # Unit arm response keeps the arithmetic readable: each step moves 0.05 m * action.
 DIRECT = {"alpha": 0.0, "beta": 0.0, "motion_gain": 1.0, "motion_lag": 0.0}

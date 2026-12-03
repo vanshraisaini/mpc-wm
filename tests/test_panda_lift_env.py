@@ -2,8 +2,12 @@ import unittest
 
 import numpy as np
 
-from mpc_baseline.benchmark import CONDITIONS
-from mpc_baseline.lift_env import LiftEnv, LiftSuccess
+from envs import get_spec
+from envs.panda_lift import CONDITIONS, LiftEnv, LiftState, LiftSuccess
+
+
+def at_height(height, grasped=True):
+    return LiftState(np.zeros(3), np.array([0.0, 0.0, height]), 0.059, grasped)
 
 
 class TestLiftSuccess(unittest.TestCase):
@@ -11,11 +15,11 @@ class TestLiftSuccess(unittest.TestCase):
         goal_height = 0.9
         tracker = LiftSuccess(goal_height)
         for _ in range(9):
-            tracker.update(goal_height - 0.02, grasped=True)
+            tracker.update(at_height(goal_height - 0.02))
         self.assertFalse(tracker.succeeded)
-        tracker.update(goal_height + 0.02, grasped=True)
+        tracker.update(at_height(goal_height + 0.02))
         self.assertTrue(tracker.succeeded)
-        tracker.update(goal_height, grasped=False)
+        tracker.update(at_height(goal_height, grasped=False))
         self.assertTrue(tracker.succeeded)
 
     def test_interruption_restarts_consecutive_steps(self):
@@ -29,12 +33,12 @@ class TestLiftSuccess(unittest.TestCase):
             with self.subTest(height=height, grasped=grasped):
                 tracker = LiftSuccess(goal_height)
                 for _ in range(9):
-                    tracker.update(goal_height, grasped=True)
-                tracker.update(height, grasped=grasped)
+                    tracker.update(at_height(goal_height))
+                tracker.update(at_height(height, grasped))
                 for _ in range(9):
-                    tracker.update(goal_height, grasped=True)
+                    tracker.update(at_height(goal_height))
                 self.assertFalse(tracker.succeeded)
-                tracker.update(goal_height, grasped=True)
+                tracker.update(at_height(goal_height))
                 self.assertTrue(tracker.succeeded)
 
 
@@ -50,7 +54,9 @@ class TestLiftEnv(unittest.TestCase):
 
         for condition in CONDITIONS:
             with self.subTest(condition=condition.name):
-                env = condition.make_env(reset_seed=1000)
+                mass_scale = condition.env_kwargs.get("cube_mass_scale", 1.0)
+                friction_scale = condition.env_kwargs.get("cube_friction_scale", 1.0)
+                env = LiftEnv(1000, **condition.env_kwargs)
                 try:
                     state, goal = env.reset()
                     np.testing.assert_array_equal(goal, nominal_goal)
@@ -69,15 +75,15 @@ class TestLiftEnv(unittest.TestCase):
                         if reset_index > 0:
                             env.reset()
                         self.assertEqual(
-                            model.body_mass[body], nominal_model.body_mass[body] * condition.cube_mass_scale
+                            model.body_mass[body], nominal_model.body_mass[body] * mass_scale
                         )
                         np.testing.assert_array_equal(
                             model.body_inertia[body],
-                            nominal_model.body_inertia[body] * condition.cube_mass_scale,
+                            nominal_model.body_inertia[body] * mass_scale,
                         )
                         np.testing.assert_array_equal(
                             model.geom_friction[geom],
-                            nominal_model.geom_friction[geom] * condition.cube_friction_scale,
+                            nominal_model.geom_friction[geom] * friction_scale,
                         )
                 finally:
                     env.close()
@@ -101,6 +107,18 @@ class TestLiftEnv(unittest.TestCase):
         arm.set_goal(np.zeros(3))
         np.testing.assert_allclose(arm.goal_pos, arm.ref_pos)
         np.testing.assert_allclose(arm.goal_ori, reset_orientation, atol=1e-12, rtol=0)
+
+    def test_registered_spec_and_state_vector(self):
+        spec = get_spec("panda_lift")
+        self.assertIs(spec.make_env, LiftEnv)
+        env = spec.make_env(seed=0)
+        self.addCleanup(env.close)
+        state, goal = env.reset()
+        self.assertEqual(env.action_spec[0].shape, (4,))
+        vector = state.as_array()
+        self.assertEqual(vector.shape, (11,))
+        np.testing.assert_array_equal(vector[3:6], state.cube_pos)
+        self.assertEqual(env.goal_distance(state, goal), np.linalg.norm(state.cube_pos - goal))
 
 
 if __name__ == "__main__":

@@ -2,12 +2,20 @@ import unittest
 
 import numpy as np
 
-from mpc_baseline.mppi import MPPI
+from mpc_baseline.planners.mppi import MPPI, MPPIConfig
+
+
+def lift_config(**overrides):
+    """! Three continuous xyz dimensions and one binary gripper that starts open."""
+    return MPPIConfig(
+        noise_scale=(0.45, 0.45, 0.45, 1.25), rest_action=(0.0, 0.0, 0.0, -1.0), binary_dims=(3,),
+        **overrides,
+    )
 
 
 class TestMPPI(unittest.TestCase):
     def test_weights_favor_lower_cost_and_actions_are_legal(self):
-        planner = MPPI(seed=0, num_samples=128, horizon=3, temperature=0.02)
+        planner = MPPI(lift_config(num_samples=128, horizon=3, temperature=0.02), seed=0)
         state = object()
         expected_xyz = None
 
@@ -30,7 +38,7 @@ class TestMPPI(unittest.TestCase):
         self.assertEqual(action[3], 1.0)
 
     def test_warm_start_shifts_and_reset_clears_it(self):
-        planner = MPPI(seed=0, num_samples=128, horizon=3)
+        planner = MPPI(lift_config(num_samples=128, horizon=3, temperature=0.02), seed=0)
         chosen_plan = None
         nominal_plans = []
 
@@ -57,8 +65,8 @@ class TestMPPI(unittest.TestCase):
         np.testing.assert_array_equal(nominal_plans[2], open_plan)
 
     def test_equal_seeds_reproduce_actions_across_calls_and_reset(self):
-        first = MPPI(seed=42, num_samples=64, horizon=4)
-        second = MPPI(seed=42, num_samples=64, horizon=4)
+        first = MPPI(lift_config(num_samples=64, horizon=4, temperature=0.02), seed=42)
+        second = MPPI(lift_config(num_samples=64, horizon=4, temperature=0.02), seed=42)
 
         def score_sequences(state, actions):
             return np.sum((actions[..., 0] - 0.3) ** 2, axis=1)
@@ -71,6 +79,30 @@ class TestMPPI(unittest.TestCase):
         after_reset = first.plan(None, score_sequences)
         np.testing.assert_array_equal(after_reset, second.plan(None, score_sequences))
         self.assertFalse(np.array_equal(before_reset, after_reset))
+
+    def test_action_layout_comes_from_config(self):
+        config = MPPIConfig(noise_scale=(0.5, 0.0, 1.0), rest_action=(0.2, 0.3, 1.0), binary_dims=(2,),
+                            num_samples=32, horizon=2)
+        planner = MPPI(config, seed=0)
+        seen = []
+
+        def score_sequences(state, actions):
+            seen.append(actions)
+            return np.zeros(len(actions))
+
+        action = planner.plan(None, score_sequences)
+        actions = seen[0]
+        self.assertEqual(actions.shape, (32, 2, 3))
+        np.testing.assert_array_equal(actions[..., 1], 0.3)
+        self.assertTrue(np.all(np.abs(actions[..., 0]) <= 1.0))
+        self.assertTrue(np.all(np.abs(actions[..., 2]) == 1.0))
+        self.assertEqual(action.shape, (3,))
+
+    def test_config_rejects_mismatched_action_layout(self):
+        with self.assertRaises(ValueError):
+            MPPIConfig(noise_scale=(0.5, 0.5), rest_action=(0.0,))
+        with self.assertRaises(ValueError):
+            MPPIConfig(noise_scale=(0.5, 0.5), rest_action=(0.0, 0.0), binary_dims=(2,))
 
 
 if __name__ == "__main__":

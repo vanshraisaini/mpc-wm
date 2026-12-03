@@ -1,1 +1,1 @@
-"""Baseline experiments for Panda Lift."""
+"""MPPI model-predictive control baseline for the environments in envs."""

@@ -26,9 +26,19 @@ class LiftState:
     grasped: bool
     ee_vel: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
+    def as_array(self) -> np.ndarray:
+        """! [ee_pos(3), cube_pos(3), gripper_opening, grasped, ee_vel(3)] as float64."""
+        return np.concatenate([
+            self.ee_pos, self.cube_pos, [self.gripper_opening, float(self.grasped)], self.ee_vel
+        ])
+
 
 class LiftEnv:
     """! Headless Panda Lift with normalized [dx, dy, dz, gripper] actions in [-1, 1]."""
+
+    control_freq = CONTROL_FREQ
+    episode_steps = HORIZON
+    cameras = ("sideview", "agentview", "frontview")
 
     def __init__(
         self,
@@ -107,6 +117,13 @@ class LiftEnv:
         obs, _, _, _ = self._env.step(action)
         return self._measure(obs)
 
+    def success_tracker(self, goal: np.ndarray) -> "LiftSuccess":
+        return LiftSuccess(goal[2])
+
+    def goal_distance(self, state: LiftState, goal: np.ndarray) -> float:
+        """! Euclidean cube-to-goal distance (m)."""
+        return float(np.linalg.norm(state.cube_pos - goal))
+
     def render_frame(self, camera: str) -> np.ndarray:
         """! Render an RGB frame of shape (480, 640, 3) with offscreen enabled."""
         frame = self._env.sim.render(width=640, height=480, camera_name=camera)
@@ -138,8 +155,8 @@ class LiftSuccess:
         self._consecutive_steps = 0
         self.succeeded = False
 
-    def update(self, cube_height: float, grasped: bool) -> None:
-        if grasped and self._min_height <= cube_height <= self._max_height:
+    def update(self, state: LiftState) -> None:
+        if state.grasped and self._min_height <= state.cube_pos[2] <= self._max_height:
             self._consecutive_steps += 1
             if self._consecutive_steps == SUCCESS_STEPS:
                 self.succeeded = True
