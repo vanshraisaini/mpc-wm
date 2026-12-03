@@ -48,8 +48,8 @@ height stays within 0.02 m of the goal height for 10 consecutive steps.
 The evaluator reports success and the final Euclidean cube-to-goal distance
 in meters for each episode.
 
-MPPI plans from the measured end-effector and cube positions and pad contacts at
-every step. It scores sampled action sequences with the analytical lift model
+MPPI plans from the measured end-effector position and last-step displacement,
+cube position, finger opening, and pad contacts at every step. It scores sampled action sequences with the analytical lift model
 and applies only the first action before measuring again. The evaluator reports
 each episode's median planning latency and the median and 95th percentile across
 all planning calls in milliseconds. These timings cover sampling, scoring,
@@ -62,13 +62,28 @@ The frozen evaluator defaults use 1,024 samples, a 14-step horizon, temperature
 temporal correlation. The model uses approach and action cost weights of 1.0
 and 0.0001 and a grasp radius of 0.015 m.
 
+The analytical model's dynamics are fit to the simulator. The arm follows a
+first-order lag: each step's displacement is 0.45 times the previous one plus
+0.55 times 0.26 of the commanded delta, since the OSC controller settles at about
+a quarter of the command after a two-step rise. The fingers close or open by
+0.007 m of total opening per step. A grasp forms when closing fingers pass the
+0.059 m cube width with the end effector within the grasp radius of the cube
+center, about five closing steps from fully open. A held cube is released only
+after about seven open commands, when the opening has grown by 0.0018 m at
+0.0003 m per step.
+
 Development tuning used fresh environments with reset seeds 0–9 and a
 separately seeded planner with the same integer for each episode. Configurations
 were ranked by success count, mean final distance, then median planning latency.
 The initial 24-step horizon and 0.02 temperature yielded 1/10 successes and
 0.0791 m mean final distance. The frozen defaults yielded 7/10 successes and
 0.0501 m mean final distance, with a 1.745 ms median and 1.814 ms p95 planning
-latency across the 2,000 calls in a sequential run.
+latency across the 2,000 calls in a sequential run. Those results used an
+earlier model that moved the arm by the full commanded delta and grasped or
+released the cube instantly. The fitted dynamics above were compared on
+reset seeds 0–19 in fresh environments: the earlier model scored
+11/20 and the fitted model 18/20, with 0.0645 m and 0.0110 m mean final
+distance.
 
 ### Export videos
 
@@ -140,12 +155,16 @@ the 50 ms control period.
 
 | Condition | Successes | Mean final distance (m) | Planner p50 (ms) | Planner p95 (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| Nominal | 65/150 | 0.0776 | 1.821 | 2.082 |
-| Cube mass 0.5× | 67/150 | 0.0794 | 1.789 | 2.078 |
-| Cube mass 2× | 63/150 | 0.0739 | 1.804 | 2.004 |
-| Cube mass 4× | 71/150 | 0.0691 | 1.803 | 2.044 |
-| Cube geom friction 0.5× | 65/150 | 0.0776 | 1.808 | 2.076 |
-| Cube geom friction 2× | 70/150 | 0.0617 | 1.791 | 2.011 |
+| Nominal | 138/150 | 0.0125 | 3.289 | 3.613 |
+| Cube mass 0.5× | 135/150 | 0.0150 | 3.283 | 3.586 |
+| Cube mass 2× | 133/150 | 0.0132 | 3.319 | 3.537 |
+| Cube mass 4× | 123/150 | 0.0219 | 3.316 | 3.616 |
+| Cube geom friction 0.5× | 138/150 | 0.0125 | 3.306 | 3.539 |
+| Cube geom friction 2× | 133/150 | 0.0151 | 3.321 | 3.604 |
+
+The earlier model, with full commanded motion and an instant gripper, scored
+65, 67, 63, 71, 65, and 70 successes out of 150 in the same condition order,
+with 0.0617–0.0794 m mean final distance and planner p50 near 1.8 ms.
 
 The scripted probe observed contact dimension 3 for the table and both finger
 pads in all six conditions. The measured sliding coefficient was 2.0 at each pad

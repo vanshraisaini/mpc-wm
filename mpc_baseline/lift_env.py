@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 
 import mujoco
@@ -16,12 +16,15 @@ SUCCESS_STEPS = 10
 
 @dataclass
 class LiftState:
-    """! Measured world-frame xyz positions (m), total finger displacement (m), and both-pad contact."""
+    """! Measured world-frame xyz positions (m), total finger displacement (m), both-pad contact,
+    and the end effector's displacement over the last control step (m).
+    """
 
     ee_pos: np.ndarray
     cube_pos: np.ndarray
     gripper_opening: float
     grasped: bool
+    ee_vel: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
 
 class LiftEnv:
@@ -65,6 +68,7 @@ class LiftEnv:
         self._nominal_cube_mass = model.body_mass[self._cube_body_id]
         self._nominal_cube_inertia = model.body_inertia[self._cube_body_id].copy()
         self._nominal_cube_friction = model.geom_friction[self._cube_geom_id].copy()
+        self._prev_ee_pos = None
 
     @property
     def action_spec(self) -> tuple[np.ndarray, np.ndarray]:
@@ -81,6 +85,7 @@ class LiftEnv:
         arm.reset_goal(goal_update_mode="desired")
         arm.compute_goal_pos = partial(arm.compute_goal_pos, goal_update_mode="achieved")
 
+        self._prev_ee_pos = None
         state = self._measure(obs)
         goal = state.cube_pos.copy()
         goal[2] = self._env.table_offset[2] + GOAL_HEIGHT_M
@@ -112,11 +117,15 @@ class LiftEnv:
 
     def _measure(self, obs: dict) -> LiftState:
         finger_pos = obs["robot0_gripper_qpos"]
+        ee_pos = obs["robot0_eef_pos"].copy()
+        ee_vel = np.zeros(3) if self._prev_ee_pos is None else ee_pos - self._prev_ee_pos
+        self._prev_ee_pos = ee_pos
         return LiftState(
             ee_pos=obs["robot0_eef_pos"],
             cube_pos=obs["cube_pos"],
             gripper_opening=float(finger_pos[0] - finger_pos[1]),
             grasped=self._env._check_grasp(self._env.robots[0].gripper["right"], self._env.cube),
+            ee_vel=ee_vel,
         )
 
 

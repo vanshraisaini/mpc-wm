@@ -94,8 +94,10 @@ class TestLiftEnv(unittest.TestCase):
         self.assertAlmostEqual(goal[2], env._env.table_offset[2] + 0.1)
         self.assertLess(reset_orientation[2, 2], -0.98)
 
-        env.step(np.array([1.0, 0.5, -1.0, -1.0]))
+        np.testing.assert_array_equal(state.ee_vel, np.zeros(3))
+        next_state = env.step(np.array([1.0, 0.5, -1.0, -1.0]))
         np.testing.assert_allclose(arm.goal_pos, state.ee_pos + [0.05, 0.025, -0.05])
+        np.testing.assert_allclose(next_state.ee_vel, next_state.ee_pos - state.ee_pos)
         arm.set_goal(np.zeros(3))
         np.testing.assert_allclose(arm.goal_pos, arm.ref_pos)
         np.testing.assert_allclose(arm.goal_ori, reset_orientation, atol=1e-12, rtol=0)
