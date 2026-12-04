@@ -5,10 +5,12 @@ import numpy as np
 
 from envs.robosuite_common import (
     DELTA_SCALE_M,
+    camera_images,
     gripper_opening,
     hold_orientation_after_reset,
     is_grasping,
     make_panda_osc_env,
+    proprioception,
     step_displacement,
 )
 
@@ -18,12 +20,19 @@ HORIZON = 200
 GOAL_HEIGHT_M = 0.10
 HEIGHT_TOLERANCE_M = 0.02
 SUCCESS_STEPS = 10
+# Observation size for learned models (proposal: 84 x 84 RGB from agentview).
+IMAGE_SIZE = 84
 
 
 @dataclass
 class LiftState:
     """! Measured world-frame xyz positions (m), total finger displacement (m), both-pad contact,
     and the end effector's displacement over the last control step (m).
+
+    When the env is built with image_cameras, images maps each camera to an
+    (IMAGE_SIZE, IMAGE_SIZE, 3) uint8 RGB image and proprio holds robot-only measurements
+    (see envs.robosuite_common.proprioception). Learned models read only these two;
+    cube_pos and grasped are privileged and serve as training labels.
     """
 
     ee_pos: np.ndarray
@@ -31,6 +40,8 @@ class LiftState:
     gripper_opening: float
     grasped: bool
     ee_vel: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    images: dict[str, np.ndarray] | None = field(default=None, compare=False)
+    proprio: np.ndarray | None = field(default=None, compare=False)
 
     def as_array(self) -> np.ndarray:
         """! [ee_pos(3), cube_pos(3), gripper_opening, grasped, ee_vel(3)] as float64."""
@@ -53,9 +64,21 @@ class LiftEnv:
         cube_mass_scale: float = 1.0,
         cube_friction_scale: float = 1.0,
         offscreen: bool = False,
+        image_cameras: tuple[str, ...] = (),
+        image_size: int = IMAGE_SIZE,
     ):
+        """! image_cameras, for example ("agentview",) or ("agentview", "robot0_eye_in_hand"),
+        adds image_size x image_size RGB images and proprioception to every state.
+        """
+        self.image_cameras = tuple(image_cameras)
         self._env = make_panda_osc_env(
-            "Lift", seed, control_freq=CONTROL_FREQ, horizon=HORIZON, offscreen=offscreen
+            "Lift",
+            seed,
+            control_freq=CONTROL_FREQ,
+            horizon=HORIZON,
+            offscreen=offscreen,
+            image_cameras=self.image_cameras,
+            image_size=image_size,
         )
         self._cube_mass_scale = cube_mass_scale
         self._cube_friction_scale = cube_friction_scale
@@ -124,6 +147,8 @@ class LiftEnv:
             gripper_opening=gripper_opening(obs),
             grasped=is_grasping(self._env, self._env.cube),
             ee_vel=ee_vel,
+            images=camera_images(obs, self.image_cameras) if self.image_cameras else None,
+            proprio=proprioception(obs) if self.image_cameras else None,
         )
 
 
