@@ -9,11 +9,30 @@ import robosuite
 DELTA_SCALE_M = 0.05
 
 
-def make_panda_osc_env(task: str, seed: int, *, control_freq: int, horizon: int, offscreen: bool, **kwargs):
+def make_panda_osc_env(
+    task: str,
+    seed: int,
+    *,
+    control_freq: int,
+    horizon: int,
+    offscreen: bool,
+    image_cameras: tuple[str, ...] = (),
+    image_size: int = 84,
+    **kwargs,
+):
     """! Build a headless Panda task with world-frame OSC position deltas of up to 0.05 m per axis.
 
-    The gripper opens at -1 and closes at +1. Extra kwargs go to robosuite.make.
+    The gripper opens at -1 and closes at +1. With image_cameras, every observation also
+    holds an image_size x image_size RGB image per camera under "<camera>_image", which
+    needs the offscreen renderer. Extra kwargs go to robosuite.make.
     """
+    if image_cameras:
+        kwargs.update(
+            camera_names=list(image_cameras),
+            camera_heights=image_size,
+            camera_widths=image_size,
+            camera_depths=False,
+        )
     arm = robosuite.load_part_controller_config(default_controller="OSC_POSITION")
     arm.update(
         input_type="delta",
@@ -29,8 +48,8 @@ def make_panda_osc_env(task: str, seed: int, *, control_freq: int, horizon: int,
         controller_configs={"type": "BASIC", "body_parts": {"right": arm}},
         initialization_noise=None,
         has_renderer=False,
-        has_offscreen_renderer=offscreen,
-        use_camera_obs=False,
+        has_offscreen_renderer=offscreen or bool(image_cameras),
+        use_camera_obs=bool(image_cameras),
         control_freq=control_freq,
         horizon=horizon,
         hard_reset=False,
@@ -60,6 +79,21 @@ def gripper_opening(obs: dict) -> float:
 def is_grasping(env, obj) -> bool:
     """! True when both finger pads touch obj."""
     return env._check_grasp(env.robots[0].gripper["right"], obj)
+
+
+def camera_images(obs: dict, cameras: tuple[str, ...]) -> dict[str, np.ndarray]:
+    """! RGB uint8 images of shape (H, W, 3) per camera, top row first.
+
+    robosuite's default OpenGL convention returns images upside down, so flip them.
+    """
+    return {camera: obs[f"{camera}_image"][::-1].copy() for camera in cameras}
+
+
+def proprioception(obs: dict) -> np.ndarray:
+    """! [eef_pos(3), eef_quat(4), gripper_qpos(2)]: robot-only measurements, no object state."""
+    return np.concatenate([
+        obs["robot0_eef_pos"], obs["robot0_eef_quat"], obs["robot0_gripper_qpos"]
+    ]).astype(np.float64)
 
 
 def step_displacement(ee_pos: np.ndarray, prev_ee_pos: np.ndarray | None) -> np.ndarray:

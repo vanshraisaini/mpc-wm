@@ -62,3 +62,26 @@ PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 python -u -m scripts.benchmark 
   OPENBLAS_NUM_THREADS=1 python -m scripts.sweep_mppi --env pick_place_can --seeds 0-20 \
     --model hover_height=0.12
   ```
+
+## Image observations (for the learned world model)
+
+`LiftEnv` can add camera images and proprioception to every state. Planners that
+use ground-truth state ignore them. The default env renders nothing extra.
+
+```python
+from envs.panda_lift import LiftEnv
+
+env = LiftEnv(seed=0, image_cameras=("agentview", "robot0_eye_in_hand"))  # 84x84 by default
+state, goal = env.reset()
+state.images["agentview"]  # (84, 84, 3) uint8 RGB, top row first
+state.proprio              # [eef_pos(3), eef_quat(4), gripper_qpos(2)]
+```
+
+`cube_pos` and `grasped` are still in the state, but they are privileged: use them only
+as training labels. To check the images by eye:
+
+```bash
+python -m scripts.preview_images --cameras agentview robot0_eye_in_hand
+```
+
+This saves `results/panda_lift/image_preview.png`, one row per camera.
