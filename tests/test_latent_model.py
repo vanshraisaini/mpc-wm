@@ -104,6 +104,21 @@ class TestLatentWorldModel(unittest.TestCase):
         pred = z[0] + model.dynamics.members[0].predict(np.concatenate([z[0], u[0]])[None])[0]
         self.assertLess(np.linalg.norm(pred - z[1]), np.linalg.norm(z[0] - z[1]) + 0.05)
 
+    def test_setup_uses_the_tuned_weights_and_accepts_overrides(self):
+        import argparse
+
+        from mpc_baseline.models import parse_model_kwargs
+        from world_model.latent import DEFAULT_COST_WEIGHT, DEFAULT_GOAL_WEIGHT
+
+        setup = get_mpc_setup("panda_lift", self.path)
+        self.assertEqual(setup.model_kwargs["goal_weight"], DEFAULT_GOAL_WEIGHT)
+        self.assertEqual(setup.model_kwargs["cost_weight"], DEFAULT_COST_WEIGHT)
+        overrides = parse_model_kwargs(argparse.ArgumentParser(), ["goal_weight=0.5", "cost_weight=2"])
+        self.assertEqual(overrides, {"goal_weight": 0.5, "cost_weight": 2.0})
+        tuned = get_mpc_setup("panda_lift", self.path, None, overrides)
+        self.assertEqual((tuned.model_kwargs["goal_weight"], tuned.model_kwargs["cost_weight"]), (0.5, 2.0))
+        self.assertEqual(tuned.env_kwargs, setup.env_kwargs)
+
     def test_setup_renders_cameras_and_scores_sequences(self):
         from envs.panda_lift import LiftEnv
         from world_model.latent import LatentLiftModel

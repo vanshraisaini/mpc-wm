@@ -36,10 +36,11 @@ def run_condition(
     groups: tuple[int, ...],
     model_path: str | None = None,
     uncertainty_weight: float | None = None,
+    model_kwargs: dict | None = None,
 ) -> tuple[list[dict], np.ndarray]:
     """! Run every (planner group, reset seed) pair in fresh environments for one condition."""
     spec = get_spec(env_name)
-    setup = get_mpc_setup(env_name, model_path, uncertainty_weight)
+    setup = get_mpc_setup(env_name, model_path, uncertainty_weight, model_kwargs)
     episode_count = len(reset_seeds) * len(groups)
     print(f"{condition.name}: starting {episode_count} episodes", flush=True)
     rows = []
@@ -111,6 +112,7 @@ def run_benchmark(
     model_path: str | None = None,
     conditions: tuple[str, ...] | None = None,
     uncertainty_weight: float | None = None,
+    model_kwargs: dict | None = None,
 ) -> list[dict]:
     """! Run all conditions, write episodes.csv, planning_times.npz, summary.json, config.json.
 
@@ -118,7 +120,7 @@ def run_benchmark(
     as its disagreement penalty; conditions limits the run to the named conditions.
     """
     spec = get_spec(env_name)
-    setup = get_mpc_setup(env_name, model_path, uncertainty_weight)
+    setup = get_mpc_setup(env_name, model_path, uncertainty_weight, model_kwargs)
     selected = tuple(c for c in spec.conditions if conditions is None or c.name in conditions)
     diagnostics = {}
     if spec.diagnose is not None:
@@ -142,19 +144,20 @@ def run_benchmark(
         "workers": workers,
         "versions": _versions(),
         "model_path": model_path,
+        "model_kwargs_overrides": model_kwargs or {},
         "conditions": [asdict(condition) for condition in selected],
         "diagnostics": diagnostics,
     }
     if workers == 1:
         results = [
-            run_condition(env_name, c, reset_seeds, groups, model_path, uncertainty_weight)
+            run_condition(env_name, c, reset_seeds, groups, model_path, uncertainty_weight, model_kwargs)
             for c in selected
         ]
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(
                 run_condition, repeat(env_name), selected, repeat(reset_seeds), repeat(groups),
-                repeat(model_path), repeat(uncertainty_weight),
+                repeat(model_path), repeat(uncertainty_weight), repeat(model_kwargs),
             ))
 
     output_dir.mkdir(parents=True, exist_ok=True)

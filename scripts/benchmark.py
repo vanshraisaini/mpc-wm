@@ -12,7 +12,7 @@ from pathlib import Path
 
 from envs import get_spec
 from mpc_baseline.benchmark import PLANNER_GROUPS, RESET_SEEDS, run_benchmark
-from mpc_baseline.models import mpc_env_names
+from mpc_baseline.models import mpc_env_names, parse_model_kwargs
 
 
 def main() -> None:
@@ -28,6 +28,10 @@ def main() -> None:
         help="Ensemble disagreement penalty (default: world_model.state_model's).",
     )
     parser.add_argument("--conditions", nargs="+", help="Run only these conditions (default: all).")
+    parser.add_argument(
+        "--model-kwarg", nargs="+", default=[], metavar="NAME=VALUE",
+        help="Override cost model settings, for example goal_weight=0.3 cost_weight=1.",
+    )
     parser.add_argument(
         "--episodes", type=int, default=len(RESET_SEEDS),
         help="Number of held-out reset seeds per condition and planner group.",
@@ -62,6 +66,7 @@ def main() -> None:
         model_path=None if args.model_path is None else str(args.model_path),
         conditions=tuple(c.name for c in conditions),
         uncertainty_weight=args.uncertainty_weight,
+        model_kwargs=parse_model_kwargs(parser, args.model_kwarg),
     )
     for entry in summary:
         print(

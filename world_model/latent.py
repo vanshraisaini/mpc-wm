@@ -397,6 +397,14 @@ class LatentLiftModel:
         return costs
 
 
+# Weights of the latent goal distance and the cost head in cost (3). On 8 development seeds
+# (5-12) with the 750-episode model: goal 0.3 succeeded 4/8, goal 0.1 and 0.5 1/8 each,
+# goal 1 with cost 3 or 10 0/2. A strong goal term makes the arm hover in the goal
+# image's pose without the cube; without it the arm wanders off.
+DEFAULT_GOAL_WEIGHT = 0.3
+DEFAULT_COST_WEIGHT = 1.0
+
+
 def latent_setup(env_name: str, model_path, uncertainty_weight: float | None = None) -> MPCSetup:
     """! The baseline's MPPI settings planning in latent space; the env must render the cameras."""
     if env_name != "panda_lift":
@@ -407,7 +415,8 @@ def latent_setup(env_name: str, model_path, uncertainty_weight: float | None = N
     return MPCSetup(
         make_model=LatentLiftModel,
         model_kwargs={
-            "model_path": str(model_path), "goal_weight": 1.0, "cost_weight": 1.0, "beta": 1e-4,
+            "model_path": str(model_path), "goal_weight": DEFAULT_GOAL_WEIGHT,
+            "cost_weight": DEFAULT_COST_WEIGHT, "beta": 1e-4,
             "uncertainty_weight": 0.0 if uncertainty_weight is None else uncertainty_weight,
         },
         mppi=ANALYTICAL.mppi,

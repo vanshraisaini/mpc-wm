@@ -246,6 +246,13 @@ inside the range seen in training and the cost head inside the range of real cos
 first model without these guards drove the arm 75–87 cm away from the cube, into states
 the model had never seen, where it predicted near-zero cost.
 
+Cost (3) weighs the latent goal distance against the cost head. On 8 development seeds
+(5–12), goal weight 0.3 with cost weight 1 succeeded 4/8; 0.1 and 0.5 succeeded 1/8 each,
+and goal weight 1 with cost weight 3 or 10 did not lift. A strong goal term makes the arm
+hover in the goal image's pose without the cube (the arm dominates the image; the cube is
+small); without it the arm wanders off. 0.3 / 1 is the default; override it with
+`--model-kwarg goal_weight=0.5 cost_weight=1` in evaluate or benchmark.
+
 The planner renders the goal image in a separate Python process. Rendering it in a
 second simulator inside the planning process corrupted the episode's camera on macOS
 (it returned noise from then on), so the planner saw garbage and every episode failed
