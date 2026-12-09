@@ -313,6 +313,48 @@ def load_cached(directory) -> LatentWorldModel:
     return _MODELS[key]
 
 
+def _render_goal(goal, cameras):
+    """! Goal images and proprio for a goal xyz (runs in a separate process; see LatentLiftModel)."""
+    from envs.panda_lift.goal import goal_state_at
+
+    state = goal_state_at(np.asarray(goal, dtype=float), image_cameras=tuple(cameras))
+    return {c: state.images[c] for c in cameras}, state.proprio
+
+
+def render_goal_isolated(goal, cameras):
+    """! Render the goal observation in a separate Python process.
+
+    The goal is rendered in a second simulator while the episode's simulator is open.
+    On macOS, two offscreen renderers in one process corrupt each other: after the goal
+    render, the episode's camera returned noise, so the planner saw garbage. A separate
+    process (started with the same Python, results passed back through a file) avoids
+    that on every platform and does not depend on how the calling script was started.
+    """
+    import json
+    import subprocess
+    import sys
+    import tempfile
+
+    root = str(Path(__file__).resolve().parents[1])
+    code = (
+        "import sys, json, numpy as np; sys.path.insert(0, sys.argv[4]); "
+        "from world_model.latent import _render_goal; "
+        "images, proprio = _render_goal(json.loads(sys.argv[1]), json.loads(sys.argv[2])); "
+        "np.savez(sys.argv[3], proprio=proprio, **{'img_' + c: v for c, v in images.items()})"
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "goal.npz"
+        result = subprocess.run(
+            [sys.executable, "-c", code, json.dumps([float(v) for v in goal]),
+             json.dumps(list(cameras)), str(out), root],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0 or not out.exists():
+            raise RuntimeError("Goal rendering failed:\n" + result.stderr[-2000:])
+        with np.load(out) as data:
+            return {c: data["img_" + c] for c in cameras}, data["proprio"]
+
+
 def is_latent_model(path) -> bool:
     return Path(path).is_dir() and (Path(path) / "latent.npz").exists()
 
@@ -326,13 +368,12 @@ class LatentLiftModel:
 
     def __init__(self, goal: np.ndarray, *, model_path, goal_weight: float = 1.0,
                  cost_weight: float = 1.0, beta: float = 1e-4, uncertainty_weight: float = 0.0):
-        from envs.panda_lift.goal import goal_state_at
-
         self._model = load_cached(model_path)
         space = self._model.space
         self._encoder = get_encoder(space.size, space.grid, space.pretrained)
-        target = goal_state_at(goal, image_cameras=space.cameras)
-        self._z_goal = space.encode_state(target, self._encoder)
+        images, proprio = render_goal_isolated(goal, space.cameras)
+        feats = {c: self._encoder.encode(images[c][None]) for c in space.cameras}
+        self._z_goal = space.project(feats, proprio[None])[0]
         self._goal_weight, self._cost_weight = goal_weight, cost_weight
         self._beta, self._uncertainty_weight = beta, uncertainty_weight
 

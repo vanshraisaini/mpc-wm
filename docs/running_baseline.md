@@ -245,3 +245,8 @@ gripper position and z with predicting no change at all. Planning keeps predicte
 inside the range seen in training and the cost head inside the range of real costs: a
 first model without these guards drove the arm 75–87 cm away from the cube, into states
 the model had never seen, where it predicted near-zero cost.
+
+The planner renders the goal image in a separate Python process. Rendering it in a
+second simulator inside the planning process corrupted the episode's camera on macOS
+(it returned noise from then on), so the planner saw garbage and every episode failed
+the same way, while offline checks on recorded data looked fine.
