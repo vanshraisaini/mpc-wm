@@ -19,8 +19,21 @@ def mpc_env_names() -> tuple[str, ...]:
     return tuple(_REGISTRY)
 
 
-def get_mpc_setup(env_name: str) -> MPCSetup:
-    """! Return the MPCSetup for a registered environment."""
+def get_mpc_setup(env_name: str, model_path=None, uncertainty_weight=None) -> MPCSetup:
+    """! Return the MPCSetup for a registered environment.
+
+    With model_path, return the same MPPI settings planning through a learned dynamics
+    model or ensemble instead (world_model.state_model), or through a latent world model
+    when model_path is its directory (world_model.latent); uncertainty_weight then sets
+    the ensemble disagreement penalty.
+    """
+    if model_path is not None:
+        from world_model.latent import is_latent_model, latent_setup
+        from world_model.state_model import learned_setup
+
+        if is_latent_model(model_path):
+            return latent_setup(env_name, model_path, uncertainty_weight)
+        return learned_setup(env_name, model_path, uncertainty_weight)
     try:
         module_name, attr = _REGISTRY[env_name].split(":")
     except KeyError:

@@ -89,6 +89,7 @@ requests==2.34.2
 -e git+https://github.com/ARISE-Initiative/robomimic.git@d309eaecc18acf4152a830a895a6984b8ac71b05#egg=robomimic
 robosuite==1.5.2
 safetensors==0.8.0
+scikit-learn==1.9.1
 scipy==1.17.1
 setuptools==84.0.0
 six==1.17.0

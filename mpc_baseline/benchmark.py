@@ -30,11 +30,16 @@ def planner_seed(reset_seed: int, group: int) -> int:
 
 
 def run_condition(
-    env_name: str, condition: Condition, reset_seeds: tuple[int, ...], groups: tuple[int, ...]
+    env_name: str,
+    condition: Condition,
+    reset_seeds: tuple[int, ...],
+    groups: tuple[int, ...],
+    model_path: str | None = None,
+    uncertainty_weight: float | None = None,
 ) -> tuple[list[dict], np.ndarray]:
     """! Run every (planner group, reset seed) pair in fresh environments for one condition."""
     spec = get_spec(env_name)
-    setup = get_mpc_setup(env_name)
+    setup = get_mpc_setup(env_name, model_path, uncertainty_weight)
     episode_count = len(reset_seeds) * len(groups)
     print(f"{condition.name}: starting {episode_count} episodes", flush=True)
     rows = []
@@ -42,7 +47,7 @@ def run_condition(
     for group in groups:
         for reset_seed in reset_seeds:
             seed = planner_seed(reset_seed, group)
-            env = spec.make_env(reset_seed, **condition.env_kwargs)
+            env = spec.make_env(reset_seed, **condition.env_kwargs, **setup.env_kwargs)
             try:
                 result = run_episode(env, mppi_policy(setup, planner_seed=seed))
             finally:
@@ -103,13 +108,21 @@ def run_benchmark(
     reset_seeds: tuple[int, ...] = RESET_SEEDS,
     groups: tuple[int, ...] = PLANNER_GROUPS,
     workers: int = 1,
+    model_path: str | None = None,
+    conditions: tuple[str, ...] | None = None,
+    uncertainty_weight: float | None = None,
 ) -> list[dict]:
-    """! Run all conditions, write episodes.csv, planning_times.npz, summary.json, config.json."""
+    """! Run all conditions, write episodes.csv, planning_times.npz, summary.json, config.json.
+
+    model_path plans through a learned dynamics model or ensemble, with uncertainty_weight
+    as its disagreement penalty; conditions limits the run to the named conditions.
+    """
     spec = get_spec(env_name)
-    setup = get_mpc_setup(env_name)
+    setup = get_mpc_setup(env_name, model_path, uncertainty_weight)
+    selected = tuple(c for c in spec.conditions if conditions is None or c.name in conditions)
     diagnostics = {}
     if spec.diagnose is not None:
-        for condition in spec.conditions:
+        for condition in selected:
             print(f"{condition.name}: running diagnostics", flush=True)
             diagnostics[condition.name] = spec.diagnose(condition, reset_seeds[0])
 
@@ -128,15 +141,20 @@ def run_benchmark(
         "planner_seed_rule": PLANNER_SEED_RULE,
         "workers": workers,
         "versions": _versions(),
-        "conditions": [asdict(condition) for condition in spec.conditions],
+        "model_path": model_path,
+        "conditions": [asdict(condition) for condition in selected],
         "diagnostics": diagnostics,
     }
     if workers == 1:
-        results = [run_condition(env_name, c, reset_seeds, groups) for c in spec.conditions]
+        results = [
+            run_condition(env_name, c, reset_seeds, groups, model_path, uncertainty_weight)
+            for c in selected
+        ]
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(
-                run_condition, repeat(env_name), spec.conditions, repeat(reset_seeds), repeat(groups)
+                run_condition, repeat(env_name), selected, repeat(reset_seeds), repeat(groups),
+                repeat(model_path), repeat(uncertainty_weight),
             ))
 
     output_dir.mkdir(parents=True, exist_ok=True)

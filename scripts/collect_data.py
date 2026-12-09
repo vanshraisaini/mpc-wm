@@ -2,6 +2,13 @@
 
 Run from the repository root:
     python -m scripts.collect_data --episodes 20 --output results/panda_lift/data/lift_small.h5
+State-only data for learned dynamics on ground-truth state (ablation a), much faster:
+    python -m scripts.collect_data --state-only --episodes 100 --noise 0.6 --gripper-flip 0.05 \
+        --output results/panda_lift/data/lift_state.h5
+On-policy round: record the learned-model MPPI itself, then retrain on all the data:
+    python -m scripts.collect_data --state-only --policies mppi --episodes 60 --seed-start 750 \
+        --model-path results/panda_lift/models/state_dynamics.npz \
+        --output results/panda_lift/data/lift_state_onpolicy1.h5
 Each policy gets its own block of reset seeds, starting at --seed-start. The held-out
 benchmark seeds (1000-1049) are refused.
 """
@@ -26,8 +33,19 @@ def main() -> None:
     parser.add_argument("--cameras", nargs="+", default=list(DEFAULT_CAMERAS))
     parser.add_argument("--size", type=int, default=IMAGE_SIZE)
     parser.add_argument("--noise", type=float, default=0.3, help="Action noise std for noisy_scripted.")
+    parser.add_argument(
+        "--gripper-flip", type=float, default=0.0,
+        help="Per-step probability that noisy_scripted flips the gripper command (drops and re-grasps).",
+    )
+    parser.add_argument(
+        "--model-path", type=Path,
+        help="Learned dynamics for the mppi policy (on-policy rounds); analytical model if omitted.",
+    )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--no-goal-images", action="store_true")
+    parser.add_argument(
+        "--state-only", action="store_true", help="Record state, cost and actions only (no cameras)."
+    )
     parser.add_argument("--output", type=Path, default=Path("results/panda_lift/data/lift.h5"))
     args = parser.parse_args()
     if args.episodes < 1 or args.workers < 1:
@@ -38,14 +56,18 @@ def main() -> None:
         for block, policy in enumerate(args.policies)
         for i in range(args.episodes)
     ]
+    if args.model_path is not None and not args.model_path.exists():
+        parser.error(f"--model-path {args.model_path} does not exist")
     try:
         check_seeds(seed for seed, _ in jobs)
     except ValueError as error:
         parser.error(str(error))
 
+    cameras = () if args.state_only else tuple(args.cameras)
     collect = partial(
-        collect_episode, cameras=tuple(args.cameras), image_size=args.size,
-        noise=args.noise, goal_images=not args.no_goal_images,
+        collect_episode, cameras=cameras, image_size=args.size,
+        noise=args.noise, gripper_flip=args.gripper_flip, goal_images=not args.no_goal_images,
+        model_path=None if args.model_path is None else str(args.model_path),
     )
     print(f"Collecting {len(jobs)} episodes with {args.workers} workers", flush=True)
     episodes = []
@@ -55,7 +77,8 @@ def main() -> None:
             if len(episodes) % 10 == 0 or len(episodes) == len(jobs):
                 print(f"{len(episodes)}/{len(jobs)} episodes", flush=True)
 
-    write_episodes(args.output, episodes, cameras=args.cameras, image_size=args.size, noise=args.noise)
+    write_episodes(args.output, episodes, cameras=cameras, image_size=args.size, noise=args.noise,
+                   gripper_flip=args.gripper_flip, model_path=args.model_path)
     for policy in args.policies:
         group = [ep for ep in episodes if ep.policy == policy]
         successes = sum(ep.success for ep in group)

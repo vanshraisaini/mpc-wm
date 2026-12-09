@@ -3,7 +3,8 @@
 Each episode stores what the learned model may see (camera images, proprioception,
 actions) and the privileged labels it is trained against (simulator state and the task
 cost computed from it), plus the episode's goal images for z_goal. Data comes from
-random, scripted (reach-grasp-lift), and noisy scripted rollouts (proposal section 3).
+random, scripted (reach-grasp-lift), noisy scripted, and offset-grasp rollouts, plus
+on-policy rounds that record the learned-model MPPI itself (proposal section 3).
 
 HDF5 layout, one group per episode ("episode_0000", ...), T = 200 control steps:
     images/<camera>       (T+1, H, W, 3) uint8   observation before each action, then the last
@@ -14,6 +15,9 @@ HDF5 layout, one group per episode ("episode_0000", ...), T = 200 control steps:
     goal_images/<camera>  (H, W, 3)      uint8    goal observation for z_goal
     goal_proprio          (9,)           float64
     attrs: reset_seed, policy, success, goal (xyz, m)
+
+With no cameras (--state-only), images, proprio and goal images are left out: that data
+is for learned dynamics on ground-truth state (proposal ablation a).
 """
 
 from collections.abc import Callable
@@ -29,7 +33,7 @@ from envs.policies import random_policy
 from envs.rollout import Transition, run_episode
 from mpc_baseline.benchmark import RESET_SEEDS as HELD_OUT_SEEDS
 
-POLICIES = ("random", "scripted", "noisy_scripted")
+POLICIES = ("random", "scripted", "noisy_scripted", "offset_grasp", "mppi")
 # Same alpha as the analytical baseline's cost (1), so the cost head learns the same objective.
 COST_ALPHA = 1.0
 STATE_LAYOUT = "ee_pos(3), cube_pos(3), gripper_opening, grasped, ee_vel(3)"
@@ -53,13 +57,73 @@ def check_seeds(seeds) -> None:
         )
 
 
-def _noisy(policy: Callable, rng: np.random.Generator, noise: float) -> Callable:
+def _noisy(policy: Callable, rng: np.random.Generator, noise: float, gripper_flip: float) -> Callable:
+    """! Add Gaussian noise to the xyz command and flip the gripper with probability gripper_flip.
+
+    Gripper flips make the scripted policy drop and re-grasp the cube, so the data shows
+    what happens on release, not only successful lifts.
+    """
     def act(state):
         action = np.array(policy(state), dtype=float)
         action[:3] = np.clip(action[:3] + rng.normal(0.0, noise, 3), -1.0, 1.0)
+        if gripper_flip > 0.0 and rng.random() < gripper_flip:
+            action[3] = -action[3]
         return action
 
     return act
+
+
+class OffsetGraspPolicy:
+    """! Reach-grasp-lift at a random offset from the cube center, then sometimes let go.
+
+    Small offsets lift the cube; larger ones close beside or above it and miss. After a
+    lift the gripper opens with probability release_prob, dropping the cube, and the
+    policy tries again at a new offset. This shows the model misses, slips and drops,
+    which plain scripted rollouts never do.
+    """
+
+    def __init__(self, goal, rng: np.random.Generator, noise: float, release_prob: float = 0.5):
+        self._goal = np.asarray(goal, dtype=float)
+        self._rng, self._noise, self._release_prob = rng, noise, release_prob
+        self._start("approach")
+
+    def _start(self, phase):
+        if phase == "approach":
+            self._offset = self._rng.uniform([-0.025, -0.025, -0.01], [0.025, 0.025, 0.05])
+            self._hold_for = int(self._rng.integers(15, 60))
+        self._phase, self._steps = phase, 0
+
+    def __call__(self, state: LiftState) -> np.ndarray:
+        from envs.panda_lift.env import DELTA_SCALE_M
+
+        self._steps += 1
+        grasp_point = state.cube_pos + self._offset
+        gripper = -1.0
+        if self._phase == "approach":
+            target = grasp_point + np.array([0.0, 0.0, 0.08])
+            if np.linalg.norm(target - state.ee_pos) < 0.01 or self._steps > 60:
+                self._start("descend")
+        if self._phase == "descend":
+            target = grasp_point
+            if np.linalg.norm(target - state.ee_pos) < 0.006 or self._steps > 40:
+                self._start("close")
+        if self._phase == "close":
+            target, gripper = state.ee_pos, 1.0
+            if self._steps > 10:
+                self._start("lift")
+        if self._phase == "lift":
+            target, gripper = self._goal, 1.0
+            if self._steps > self._hold_for:
+                self._start("release" if self._rng.random() < self._release_prob else "hold")
+        if self._phase == "hold":
+            target, gripper = self._goal, 1.0
+        if self._phase == "release":
+            target = state.ee_pos
+            if self._steps > 10:
+                self._start("approach")
+        delta = np.clip(2.0 * (target - state.ee_pos) / DELTA_SCALE_M, -1.0, 1.0)
+        delta = np.clip(delta + self._rng.normal(0.0, self._noise, 3), -1.0, 1.0)
+        return np.array([delta[0], delta[1], delta[2], gripper])
 
 
 @dataclass
@@ -69,7 +133,7 @@ class Episode:
     success: bool
     goal: np.ndarray
     images: dict[str, np.ndarray]
-    proprio: np.ndarray
+    proprio: np.ndarray | None
     state: np.ndarray
     cost: np.ndarray
     action: np.ndarray
@@ -84,12 +148,17 @@ def collect_episode(
     cameras: tuple[str, ...] = DEFAULT_CAMERAS,
     image_size: int = IMAGE_SIZE,
     noise: float = 0.3,
+    gripper_flip: float = 0.0,
     goal_images: bool = True,
+    model_path=None,
 ) -> Episode:
     """! Run one episode with the named policy and record observations, labels, and the goal.
 
     Noise for random and noisy_scripted actions is seeded from reset_seed, so an episode
-    is reproducible from (reset_seed, policy, noise).
+    is reproducible from (reset_seed, policy, noise). With cameras=(), only state, cost
+    and actions are recorded. The mppi policy plans through the learned model at
+    model_path (the analytical model if None), with reset_seed as its planner seed: that
+    is an on-policy round, recording the states the planner itself reaches.
     """
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {POLICIES}")
@@ -104,8 +173,16 @@ def collect_episode(
         goals.append(goal)
         if policy == "random":
             return random_policy(env, rng)(goal)
+        if policy == "offset_grasp":
+            return OffsetGraspPolicy(goal, rng, noise)
+        if policy == "mppi":
+            from mpc_baseline.models import get_mpc_setup
+            from mpc_baseline.policy import mppi_policy
+
+            setup = get_mpc_setup("panda_lift", model_path)
+            return mppi_policy(setup, planner_seed=reset_seed)(goal)
         scripted = ScriptedLiftPolicy(goal)
-        return scripted if policy == "scripted" else _noisy(scripted, rng, noise)
+        return scripted if policy == "scripted" else _noisy(scripted, rng, noise, gripper_flip)
 
     def on_step(transition: Transition):
         if not states:
@@ -125,19 +202,23 @@ def collect_episode(
         success=result.success,
         goal=np.asarray(goal, dtype=float),
         images={c: np.stack([s.images[c] for s in states]) for c in cameras},
-        proprio=np.stack([s.proprio for s in states]),
+        proprio=np.stack([s.proprio for s in states]) if cameras else None,
         state=np.stack([s.as_array() for s in states]),
         cost=np.array([state_cost(s, goal) for s in states]),
         action=np.stack(actions),
     )
-    if goal_images:
+    if goal_images and cameras:
         target, _ = goal_state(reset_seed, image_cameras=cameras, image_size=image_size)
         episode.goal_images = dict(target.images)
         episode.goal_proprio = target.proprio
     return episode
 
 
-def write_episodes(path: Path, episodes: list[Episode], *, cameras, image_size: int, noise: float) -> None:
+def write_episodes(
+    path: Path, episodes: list[Episode], *, cameras, image_size: int, noise: float,
+    gripper_flip: float = 0.0,
+    model_path=None,
+) -> None:
     """! Write episodes to a new HDF5 file with the layout in this module's docstring."""
     import h5py
 
@@ -153,6 +234,8 @@ def write_episodes(path: Path, episodes: list[Episode], *, cameras, image_size: 
             cost="||cube_pos - goal||^2 + alpha * ||ee_pos - cube_pos||^2",
             cost_alpha=COST_ALPHA,
             noisy_scripted_noise=noise,
+            noisy_scripted_gripper_flip=gripper_flip,
+            mppi_model_path=str(model_path) if model_path is not None else "analytical",
         )
         for index, ep in enumerate(episodes):
             group = file.create_group(f"episode_{index:04d}")
@@ -165,7 +248,8 @@ def write_episodes(path: Path, episodes: list[Episode], *, cameras, image_size: 
                     chunks=(1, *frames.shape[1:]),
                 )
             for name in ("proprio", "state", "cost", "action"):
-                group.create_dataset(name, data=getattr(ep, name))
+                if getattr(ep, name) is not None:
+                    group.create_dataset(name, data=getattr(ep, name))
             for camera, image in ep.goal_images.items():
                 group.create_dataset(f"goal_images/{camera}", data=image)
             if ep.goal_proprio is not None:
@@ -185,8 +269,8 @@ def read_episodes(path: Path) -> list[Episode]:
                 policy=str(group.attrs["policy"]),
                 success=bool(group.attrs["success"]),
                 goal=np.array(group.attrs["goal"]),
-                images={c: group[f"images/{c}"][()] for c in group["images"]},
-                proprio=group["proprio"][()],
+                images={c: group[f"images/{c}"][()] for c in group.get("images", {})},
+                proprio=group["proprio"][()] if "proprio" in group else None,
                 state=group["state"][()],
                 cost=group["cost"][()],
                 action=group["action"][()],

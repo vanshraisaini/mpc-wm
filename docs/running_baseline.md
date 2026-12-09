@@ -108,3 +108,140 @@ evaluation episodes. `--noise` sets the action noise of `noisy_scripted` (defaul
 The goal observation comes from `envs.panda_lift.goal.goal_state(seed)`: in a fresh env
 with the same reset seed, the scripted policy lifts the cube until the success criterion
 holds, and that state's images are the goal.
+
+## Ablation (a): learned dynamics on ground-truth state
+
+The same MPPI (same settings, seeds and cost (1)) planning through a small learned
+dynamics model instead of the analytical one. Comparing the two separates the cost of
+learning dynamics from the cost of perception. Training uses scikit-learn and planning
+runs the saved weights in NumPy, so this step needs no PyTorch.
+
+```bash
+pip install scikit-learn h5py
+# 1. State-only data (no cameras): fast, about 30 KB per episode
+OPENBLAS_NUM_THREADS=1 python -m scripts.collect_data --state-only --episodes 150 \
+  --noise 0.6 --gripper-flip 0.05 --policies random scripted noisy_scripted \
+  --output results/panda_lift/data/lift_state.h5
+OPENBLAS_NUM_THREADS=1 python -m scripts.collect_data --state-only --episodes 300 \
+  --policies offset_grasp --seed-start 450 --output results/panda_lift/data/lift_state_offset.h5
+# 2. Train; prints one-step and 14-step rollout error for the learned and analytical models
+python -m scripts.train_state_dynamics \
+  --data results/panda_lift/data/lift_state.h5 results/panda_lift/data/lift_state_offset.h5
+# 3. Plan with it
+OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
+  --model-path results/panda_lift/models/state_dynamics.npz
+OPENBLAS_NUM_THREADS=1 python -m scripts.benchmark --env panda_lift --workers 6 \
+  --model-path results/panda_lift/models/state_dynamics.npz
+```
+
+`offset_grasp` matters: scripted rollouts always close the gripper exactly at the cube,
+so a model trained only on them never sees a missed grasp, predicts that the cube follows
+the gripper wherever it closes, and MPPI exploits that error (0/3 successes in testing).
+Rollouts that grasp at random offsets, miss, and drop the cube fix this. The proposal's
+on-policy rounds (collect with the learned-model MPC, retrain) are the next step.
+`--conditions nominal mass_4x` runs a subset of the benchmark conditions.
+
+### Ensemble, training seeds, and on-policy rounds
+
+`--seeds 0 1 2` trains one model per seed (the proposal's three training seeds), saves
+each as `state_dynamics_s<seed>.npz`, and saves all of them together as the ensemble
+`state_dynamics.npz`. Benchmark each seed's file on its own to see seed-to-seed spread.
+With the ensemble, MPPI averages the members' costs and adds `--uncertainty-weight`
+times their disagreement about where the cube and end effector go (ablation b: compare
+`--uncertainty-weight 0` with the default 10). Planning takes about 3x as long with
+three members.
+
+```bash
+python -m scripts.train_state_dynamics --seeds 0 1 2 \
+  --data results/panda_lift/data/lift_state.h5 results/panda_lift/data/lift_state_offset.h5
+OPENBLAS_NUM_THREADS=1 python -m scripts.benchmark --env panda_lift --workers 2 \
+  --conditions nominal mass_4x --model-path results/panda_lift/models/state_dynamics.npz \
+  --uncertainty-weight 10 --output-dir results/panda_lift/bench_ensemble_w10
+```
+
+On-policy rounds record the learned-model MPPI itself (`--policies mppi --model-path
+...`) so the model sees the states the planner reaches; retrain on all the data and use
+a new `--seed-start` each round. One round with a single model made things worse in our
+first test (74% to 49% nominal), so compare against the seed-to-seed spread before
+drawing conclusions.
+
+### Multi-step loss (PyTorch)
+
+The proposal trains dynamics with a multi-step loss: from a true start state the model
+predicts H steps ahead on its own predictions and is penalized at every step. That
+targets the errors MPPI exploits, which pile up over its 14-step plans. One-step training
+(the scikit-learn default) never sees them. `--trainer multistep` does this in PyTorch
+with the same network, starting at one step and lengthening to `--train-horizon` over
+the first epochs. It saves the same file format, so `--seeds`, ensembles, evaluate and
+benchmark work unchanged, and planning still needs no PyTorch.
+
+```bash
+pip install torch
+python -m scripts.train_state_dynamics --trainer multistep --seeds 0 1 2 \
+  --data results/panda_lift/data/lift_state.h5 results/panda_lift/data/lift_state_offset.h5 \
+  --output results/panda_lift/models/ms.npz
+```
+
+`--device auto` uses an NVIDIA GPU when there is one and the CPU otherwise (`--device mps`
+for Apple GPUs; for a network this small the CPU is usually as fast).
+
+The rollout length `--train-horizon` (default 5) matters. First test, same data, first
+20 held-out seeds, one planner group:
+
+| dynamics | nominal | mass 4× | final distance |
+|---|---|---|---|
+| analytical | 19/20 | 18/20 | 1.0 / 1.4 cm |
+| learned, one-step | 14/20 | 13/20 | 4.3 cm |
+| learned, multi-step H=14 | 5/20 | 1/20 | 8–10 cm |
+| learned, multi-step H=5 | 19/20 | 17/20 | 2.6 / 1.7 cm |
+
+H=14 had the best 14-step position error but planned worst: squared error over long
+rollouts rewards predicting the average of uncertain outcomes, so a grasp 2–3 cm off
+center that sometimes holds looks like "the cube rises partway", and MPPI hovers beside
+the cube opening and closing the gripper. H=5 keeps grasp outcomes sharp. Confirm with
+the full benchmark before relying on these 20-seed numbers.
+
+## Latent world model on DINOv2 features (proposal section 3, DINO-WM style)
+
+The main method: plan from camera images with no object poses at test time. Frozen
+DINOv2 (ViT-S/14) encodes each camera image; its patch features are averaged into a
+4×4 grid (keeps where things are) and PCA compresses each camera to 64 numbers; with
+proprioception that is z. An MLP predicts the next z from z and the action (multi-step
+loss, 5 steps), a cost head predicts cost (1) from z, and the same MPPI plans in z
+towards z_goal, the encoding of the goal image (cube placed under the goal and lifted
+in the simulator). Differences from DINO-WM (arXiv 2411.04983), all for real-time MPPI:
+pooled patches + PCA instead of all 196 patches, an MLP instead of their 19M-parameter
+transformer (their CEM planner takes about 53 s per call on an A6000), MPPI cost summed
+over the horizon plus the cost head (proposal equation 3) instead of final-step distance
+only. Like DINO-WM there is no decoder in training (their ablation found it hurt).
+
+```bash
+pip install torch timm
+# 1. Image episodes with goal images (about 3 MB each)
+OPENBLAS_NUM_THREADS=1 python -m scripts.collect_data --episodes 50 \
+  --policies random scripted noisy_scripted offset_grasp --noise 0.6 --workers 6 \
+  --output results/panda_lift/data/lift_images.h5
+# 2. Encode with DINOv2 (cached in the model folder), fit PCA, train predictor and cost head
+python -m scripts.train_latent_world_model --data results/panda_lift/data/lift_images.h5
+# 3. Plan with it: pass the model folder
+OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
+  --model-path results/panda_lift/models/dino_wm
+OPENBLAS_NUM_THREADS=1 python -m scripts.benchmark --env panda_lift --workers 2 \
+  --conditions nominal mass_4x --model-path results/panda_lift/models/dino_wm
+```
+
+The DINOv2 weights download from Hugging Face on first use. `--seeds 0 1 2` trains an
+ensemble (`--uncertainty-weight` sets its penalty at planning time), `--dino-size 112`
+encodes 4× faster at lower resolution, and `--device` picks cuda, mps or cpu. Training
+prints how well the latent goal distance tracks the true cost and the cost head's R² on
+held-back episodes: check both before benchmarking. Then check the predictor:
+
+```bash
+python -m scripts.diagnose_latent_model --model results/panda_lift/models/dino_wm
+```
+
+It rolls z forward 1, 5 and 14 steps on held-back episodes and compares the predicted
+gripper position and z with predicting no change at all. Planning keeps predicted z
+inside the range seen in training and the cost head inside the range of real costs: a
+first model without these guards drove the arm 75–87 cm away from the cube, into states
+the model had never seen, where it predicted near-zero cost.
