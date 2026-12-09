@@ -1,0 +1,196 @@
+"""! Collect Panda Lift rollouts for training the latent world model, and read them back.
+
+Each episode stores what the learned model may see (camera images, proprioception,
+actions) and the privileged labels it is trained against (simulator state and the task
+cost computed from it), plus the episode's goal images for z_goal. Data comes from
+random, scripted (reach-grasp-lift), and noisy scripted rollouts (proposal section 3).
+
+HDF5 layout, one group per episode ("episode_0000", ...), T = 200 control steps:
+    images/<camera>       (T+1, H, W, 3) uint8   observation before each action, then the last
+    proprio               (T+1, 9)       float64  [eef_pos(3), eef_quat(4), gripper_qpos(2)]
+    state                 (T+1, 11)      float64  privileged LiftState.as_array() (label only)
+    cost                  (T+1,)         float64  state_cost of each state (label for the cost head)
+    action                (T,   4)       float64  normalized [dx, dy, dz, gripper]
+    goal_images/<camera>  (H, W, 3)      uint8    goal observation for z_goal
+    goal_proprio          (9,)           float64
+    attrs: reset_seed, policy, success, goal (xyz, m)
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from envs.panda_lift import LiftEnv, LiftState, ScriptedLiftPolicy
+from envs.panda_lift.env import IMAGE_SIZE
+from envs.panda_lift.goal import DEFAULT_CAMERAS, goal_state
+from envs.policies import random_policy
+from envs.rollout import Transition, run_episode
+from mpc_baseline.benchmark import RESET_SEEDS as HELD_OUT_SEEDS
+
+POLICIES = ("random", "scripted", "noisy_scripted")
+# Same alpha as the analytical baseline's cost (1), so the cost head learns the same objective.
+COST_ALPHA = 1.0
+STATE_LAYOUT = "ee_pos(3), cube_pos(3), gripper_opening, grasped, ee_vel(3)"
+PROPRIO_LAYOUT = "eef_pos(3), eef_quat(4), gripper_qpos(2)"
+
+
+def state_cost(state: LiftState, goal: np.ndarray, alpha: float = COST_ALPHA) -> float:
+    """! ||p_obj - p_goal||^2 + alpha ||p_ee - p_obj||^2: the state terms of cost (1)."""
+    return float(
+        np.sum((state.cube_pos - goal) ** 2) + alpha * np.sum((state.ee_pos - state.cube_pos) ** 2)
+    )
+
+
+def check_seeds(seeds) -> None:
+    """! Refuse the benchmark's held-out reset seeds, so training data never sees them."""
+    overlap = sorted(set(seeds) & set(HELD_OUT_SEEDS))
+    if overlap:
+        raise ValueError(
+            f"Reset seeds {overlap[0]}-{overlap[-1]} overlap the held-out benchmark seeds "
+            f"{HELD_OUT_SEEDS[0]}-{HELD_OUT_SEEDS[-1]}; pick another range."
+        )
+
+
+def _noisy(policy: Callable, rng: np.random.Generator, noise: float) -> Callable:
+    def act(state):
+        action = np.array(policy(state), dtype=float)
+        action[:3] = np.clip(action[:3] + rng.normal(0.0, noise, 3), -1.0, 1.0)
+        return action
+
+    return act
+
+
+@dataclass
+class Episode:
+    reset_seed: int
+    policy: str
+    success: bool
+    goal: np.ndarray
+    images: dict[str, np.ndarray]
+    proprio: np.ndarray
+    state: np.ndarray
+    cost: np.ndarray
+    action: np.ndarray
+    goal_images: dict[str, np.ndarray] = field(default_factory=dict)
+    goal_proprio: np.ndarray | None = None
+
+
+def collect_episode(
+    reset_seed: int,
+    policy: str,
+    *,
+    cameras: tuple[str, ...] = DEFAULT_CAMERAS,
+    image_size: int = IMAGE_SIZE,
+    noise: float = 0.3,
+    goal_images: bool = True,
+) -> Episode:
+    """! Run one episode with the named policy and record observations, labels, and the goal.
+
+    Noise for random and noisy_scripted actions is seeded from reset_seed, so an episode
+    is reproducible from (reset_seed, policy, noise).
+    """
+    if policy not in POLICIES:
+        raise ValueError(f"policy must be one of {POLICIES}")
+    check_seeds([reset_seed])
+    rng = np.random.default_rng([reset_seed, POLICIES.index(policy)])
+    env = LiftEnv(reset_seed, image_cameras=cameras, image_size=image_size)
+    states: list[LiftState] = []
+    actions: list[np.ndarray] = []
+    goals: list[np.ndarray] = []
+
+    def make_policy(goal):
+        goals.append(goal)
+        if policy == "random":
+            return random_policy(env, rng)(goal)
+        scripted = ScriptedLiftPolicy(goal)
+        return scripted if policy == "scripted" else _noisy(scripted, rng, noise)
+
+    def on_step(transition: Transition):
+        if not states:
+            states.append(transition.state)
+        actions.append(np.asarray(transition.action, dtype=float))
+        states.append(transition.next_state)
+
+    try:
+        result = run_episode(env, make_policy, on_step=on_step)
+    finally:
+        env.close()
+
+    goal = goals[0]
+    episode = Episode(
+        reset_seed=reset_seed,
+        policy=policy,
+        success=result.success,
+        goal=np.asarray(goal, dtype=float),
+        images={c: np.stack([s.images[c] for s in states]) for c in cameras},
+        proprio=np.stack([s.proprio for s in states]),
+        state=np.stack([s.as_array() for s in states]),
+        cost=np.array([state_cost(s, goal) for s in states]),
+        action=np.stack(actions),
+    )
+    if goal_images:
+        target, _ = goal_state(reset_seed, image_cameras=cameras, image_size=image_size)
+        episode.goal_images = dict(target.images)
+        episode.goal_proprio = target.proprio
+    return episode
+
+
+def write_episodes(path: Path, episodes: list[Episode], *, cameras, image_size: int, noise: float) -> None:
+    """! Write episodes to a new HDF5 file with the layout in this module's docstring."""
+    import h5py
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as file:
+        file.attrs.update(
+            env="panda_lift",
+            cameras=list(cameras),
+            image_size=image_size,
+            control_hz=LiftEnv.control_freq,
+            state_layout=STATE_LAYOUT,
+            proprio_layout=PROPRIO_LAYOUT,
+            cost="||cube_pos - goal||^2 + alpha * ||ee_pos - cube_pos||^2",
+            cost_alpha=COST_ALPHA,
+            noisy_scripted_noise=noise,
+        )
+        for index, ep in enumerate(episodes):
+            group = file.create_group(f"episode_{index:04d}")
+            group.attrs.update(
+                reset_seed=ep.reset_seed, policy=ep.policy, success=ep.success, goal=ep.goal
+            )
+            for camera, frames in ep.images.items():
+                group.create_dataset(
+                    f"images/{camera}", data=frames, compression="gzip", compression_opts=4,
+                    chunks=(1, *frames.shape[1:]),
+                )
+            for name in ("proprio", "state", "cost", "action"):
+                group.create_dataset(name, data=getattr(ep, name))
+            for camera, image in ep.goal_images.items():
+                group.create_dataset(f"goal_images/{camera}", data=image)
+            if ep.goal_proprio is not None:
+                group.create_dataset("goal_proprio", data=ep.goal_proprio)
+
+
+def read_episodes(path: Path) -> list[Episode]:
+    """! Load every episode of a file written by write_episodes into memory."""
+    import h5py
+
+    episodes = []
+    with h5py.File(path, "r") as file:
+        for name in sorted(file):
+            group = file[name]
+            episodes.append(Episode(
+                reset_seed=int(group.attrs["reset_seed"]),
+                policy=str(group.attrs["policy"]),
+                success=bool(group.attrs["success"]),
+                goal=np.array(group.attrs["goal"]),
+                images={c: group[f"images/{c}"][()] for c in group["images"]},
+                proprio=group["proprio"][()],
+                state=group["state"][()],
+                cost=group["cost"][()],
+                action=group["action"][()],
+                goal_images={c: group[f"goal_images/{c}"][()] for c in group.get("goal_images", {})},
+                goal_proprio=group["goal_proprio"][()] if "goal_proprio" in group else None,
+            ))
+    return episodes

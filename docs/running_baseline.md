@@ -85,3 +85,26 @@ python -m scripts.preview_images --cameras agentview robot0_eye_in_hand
 ```
 
 This saves `results/panda_lift/image_preview.png`, one row per camera.
+
+## World-model data collection
+
+`scripts.collect_data` runs random, scripted (reach–grasp–lift) and noisy scripted
+episodes and writes one HDF5 file. Each episode stores 84×84 images per camera,
+proprioception and actions (what the learned model sees), the privileged state and the
+task cost computed from it (training labels only), and goal images for z_goal. The
+layout is documented at the top of `world_model/data.py`; `read_episodes` loads a file.
+
+```bash
+pip install h5py
+# Small run: 20 episodes per policy (about 3 MB per episode)
+OPENBLAS_NUM_THREADS=1 python -m scripts.collect_data --episodes 20 \
+  --output results/panda_lift/data/lift_small.h5
+```
+
+Each policy gets its own block of reset seeds from `--seed-start` (default 0). The
+held-out benchmark seeds 1000–1049 are refused, so training data never overlaps the
+evaluation episodes. `--noise` sets the action noise of `noisy_scripted` (default 0.3).
+
+The goal observation comes from `envs.panda_lift.goal.goal_state(seed)`: in a fresh env
+with the same reset seed, the scripted policy lifts the cube until the success criterion
+holds, and that state's images are the goal.
