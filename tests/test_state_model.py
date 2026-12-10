@@ -71,7 +71,7 @@ class TestStateDynamics(unittest.TestCase):
         self.assertEqual(setup.mppi, get_mpc_setup("panda_lift").mppi)
         self.assertEqual(setup.model_kwargs["model_path"], str(self.path))
         with self.assertRaises(ValueError):
-            learned_setup("pick_place_can", self.path)
+            learned_setup("no_such_env", self.path)
 
 
 class TestEnsemble(unittest.TestCase):

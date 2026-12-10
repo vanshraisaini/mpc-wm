@@ -132,6 +132,28 @@ class TestLatentWorldModel(unittest.TestCase):
         self.assertEqual(final.shape, summed.shape)
         self.assertFalse(np.allclose(final, summed))
 
+    def test_state_cost_scores_predicted_z_with_cost_1(self):
+        from envs.panda_lift import LiftEnv
+        from world_model.latent import LatentLiftModel, ZReadout
+
+        rng = np.random.default_rng(7)
+        z = rng.normal(size=(300, 17)).astype(np.float32)
+        readout = ZReadout.fit(z, z[:, :3] * 0.01)
+        np.testing.assert_allclose(readout.predict(z[:5]), z[:5, :3] * 0.01, atol=1e-3)
+        readout.save(self.path / "z_readout.npz")
+        self.addCleanup((self.path / "z_readout.npz").unlink)
+        env = LiftEnv(1003, image_cameras=CAMERAS)
+        self.addCleanup(env.close)
+        state, goal = env.reset()
+        actions = np.sign(np.random.default_rng(8).uniform(-1, 1, (6, 4, 4)))
+        latent = LatentLiftModel(goal, model_path=self.path).score_sequences(state, actions)
+        model = LatentLiftModel(goal, model_path=self.path, state_cost=1)
+        self.assertEqual(model._goal_pos.shape, (3,))
+        scored = model.score_sequences(state, actions)
+        self.assertEqual(scored.shape, (6,))
+        self.assertTrue(np.all(np.isfinite(scored)))
+        self.assertFalse(np.allclose(scored, latent))
+
     def test_setup_renders_cameras_and_scores_sequences(self):
         from envs.panda_lift import LiftEnv
         from world_model.latent import LatentLiftModel

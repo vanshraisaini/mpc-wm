@@ -289,3 +289,21 @@ python -m scripts.train_dino_readout --features results/panda_lift/models/dino_w
 OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
   --model-path results/panda_lift/models/dino_state
 ```
+
+### Which part of latent planning fails: predictor or latent goal cost
+
+The latent planner (latent predictor plus cost (3)) reached 2/12 on development seeds
+13–24, and the DINOv2 state planner (state dynamics plus cost (1)) 9/12. To separate the
+two changes, `--model-kwarg state_cost=1` keeps the latent predictor but scores each
+predicted z with cost (1): the gripper position is the proprioception part of z, and the
+cube position is read out of z by a linear readout fit with simulator labels.
+
+```bash
+python -m scripts.train_z_readout --model results/panda_lift/models/dino_wm \
+  --data results/panda_lift/data/lift_images.h5 results/panda_lift/data/lift_images_offset.h5
+OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
+  --model-path results/panda_lift/models/dino_wm --model-kwarg state_cost=1
+```
+
+Close to 9/12 means the latent goal cost was the problem; close to 2/12 means the latent
+predictor was.

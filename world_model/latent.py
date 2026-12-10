@@ -313,15 +313,18 @@ def load_cached(directory) -> LatentWorldModel:
     return _MODELS[key]
 
 
-def _render_goal(goal, cameras):
+def _render_goal(goal, cameras, env_name="panda_lift"):
     """! Goal images and proprio for a goal xyz (runs in a separate process; see LatentLiftModel)."""
-    from envs.panda_lift.goal import goal_state_at
+    if env_name == "pick_place_can":
+        from envs.pick_place_can.goal import goal_state_at
+    else:
+        from envs.panda_lift.goal import goal_state_at
 
     state = goal_state_at(np.asarray(goal, dtype=float), image_cameras=tuple(cameras))
     return {c: state.images[c] for c in cameras}, state.proprio
 
 
-def render_goal_isolated(goal, cameras):
+def render_goal_isolated(goal, cameras, env_name="panda_lift"):
     """! Render the goal observation in a separate Python process.
 
     The goal is rendered in a second simulator while the episode's simulator is open.
@@ -339,14 +342,14 @@ def render_goal_isolated(goal, cameras):
     code = (
         "import sys, json, numpy as np; sys.path.insert(0, sys.argv[4]); "
         "from world_model.latent import _render_goal; "
-        "images, proprio = _render_goal(json.loads(sys.argv[1]), json.loads(sys.argv[2])); "
+        "images, proprio = _render_goal(json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[5]); "
         "np.savez(sys.argv[3], proprio=proprio, **{'img_' + c: v for c, v in images.items()})"
     )
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "goal.npz"
         result = subprocess.run(
             [sys.executable, "-c", code, json.dumps([float(v) for v in goal]),
-             json.dumps(list(cameras)), str(out), root],
+             json.dumps(list(cameras)), str(out), root, env_name],
             capture_output=True, text=True,
         )
         if result.returncode != 0 or not out.exists():
@@ -357,6 +360,36 @@ def render_goal_isolated(goal, cameras):
 
 def is_latent_model(path) -> bool:
     return Path(path).is_dir() and (Path(path) / "latent.npz").exists()
+
+
+class ZReadout:
+    """! Linear readout from z to the cube's position relative to the gripper (m), fit with simulator labels."""
+
+    def __init__(self, z_mean, z_std, coef, intercept, metadata=None):
+        self.z_mean, self.z_std = np.asarray(z_mean, np.float32), np.asarray(z_std, np.float32)
+        self.coef, self.intercept = np.asarray(coef, np.float32), np.asarray(intercept, np.float32)
+        self.metadata = dict(metadata or {})
+
+    @classmethod
+    def fit(cls, z: np.ndarray, offsets: np.ndarray, alpha: float = 1.0) -> "ZReadout":
+        from sklearn.linear_model import Ridge
+
+        mean, std = z.mean(0), z.std(0) + 1e-6
+        ridge = Ridge(alpha=alpha).fit((z - mean) / std, offsets)
+        return cls(mean, std, ridge.coef_, ridge.intercept_)
+
+    def predict(self, z: np.ndarray) -> np.ndarray:
+        return ((np.asarray(z, np.float32) - self.z_mean) / self.z_std) @ self.coef.T + self.intercept
+
+    def save(self, path: Path) -> None:
+        np.savez(path, z_mean=self.z_mean, z_std=self.z_std, coef=self.coef, intercept=self.intercept,
+                 metadata=json.dumps(self.metadata))
+
+    @classmethod
+    def load(cls, path: Path) -> "ZReadout":
+        with np.load(path) as data:
+            return cls(data["z_mean"], data["z_std"], data["coef"], data["intercept"],
+                       json.loads(str(data["metadata"])))
 
 
 class LatentLiftModel:
@@ -370,11 +403,17 @@ class LatentLiftModel:
     scale), as in DINO-WM's planning objective. Summed over the horizon, it penalizes
     every step of a plan that goes down to the cube, because the arm low at the cube looks
     unlike the goal image (arm up, cube held), so hovering in the goal pose wins.
+
+    state_cost 1 keeps the latent predictor but scores its predicted z with cost (1)
+    instead of cost (3): the gripper position is the proprioception part of each predicted
+    z, and the cube position is read out of it by a linear readout (z_readout.npz, from
+    scripts.train_z_readout). The goal position is read out of z_goal the same way. This
+    separates the latent predictor from the latent goal cost as causes of failure.
     """
 
     def __init__(self, goal: np.ndarray, *, model_path, goal_weight: float = 1.0,
                  cost_weight: float = 1.0, beta: float = 1e-4, uncertainty_weight: float = 0.0,
-                 goal_final: float = 0.0):
+                 goal_final: float = 0.0, state_cost: float = 0.0, alpha: float = 1.0):
         self._model = load_cached(model_path)
         space = self._model.space
         self._encoder = get_encoder(space.size, space.grid, space.pretrained)
@@ -384,6 +423,14 @@ class LatentLiftModel:
         self._goal_weight, self._cost_weight = goal_weight, cost_weight
         self._beta, self._uncertainty_weight = beta, uncertainty_weight
         self._goal_final = bool(goal_final)
+        self._state_cost, self._alpha = bool(state_cost), alpha
+        if self._state_cost:
+            path = Path(model_path) / "z_readout.npz"
+            if not path.exists():
+                raise FileNotFoundError(f"{path} is missing: run scripts.train_z_readout first")
+            self._readout = ZReadout.load(path)
+            self._ee = sum(space.pca[c][1].shape[0] for c in space.cameras)
+            self._goal_pos = self._z_goal[self._ee:self._ee + 3] + self._readout.predict(self._z_goal[None])[0]
 
     def score_sequences(self, state, actions: np.ndarray) -> np.ndarray:
         space = self._model.space
@@ -392,6 +439,14 @@ class LatentLiftModel:
         horizon = actions.shape[1]
         for step, (z, action) in enumerate(self._model.rollout(z0, actions)):
             m, k, d = z.shape
+            if self._state_cost:
+                offset = self._readout.predict(z.reshape(m * k, d)).reshape(m, k, 3)
+                ee = z[..., self._ee:self._ee + 3]
+                cube_to_goal = ee + offset - self._goal_pos
+                state_term = (np.einsum("mkj,mkj->mk", cube_to_goal, cube_to_goal)
+                              + self._alpha * np.einsum("mkj,mkj->mk", offset, offset)).mean(axis=0)
+                costs += state_term + self._beta * np.einsum("kj,kj->k", action, action)
+                continue
             goal_term = space.kappa * space.distance(z, self._z_goal).mean(axis=0)
             if self._goal_final:
                 goal_term = goal_term * horizon if step == horizon - 1 else 0.0

@@ -1,4 +1,4 @@
-"""! Collect Panda Lift training data for the latent world model into one HDF5 file.
+"""! Collect Panda Lift or PickPlaceCan training data for world models into one HDF5 file.
 
 Run from the repository root:
     python -m scripts.collect_data --episodes 20 --output results/panda_lift/data/lift_small.h5
@@ -9,6 +9,9 @@ On-policy round: record the learned-model MPPI itself, then retrain on all the d
     python -m scripts.collect_data --state-only --policies mppi --episodes 60 --seed-start 750 \
         --model-path results/panda_lift/models/state_dynamics.npz \
         --output results/panda_lift/data/lift_state_onpolicy1.h5
+PickPlaceCan data, the same way with --env pick_place_can (400-step episodes):
+    python -m scripts.collect_data --env pick_place_can --state-only --episodes 150 \
+        --output results/pick_place_can/data/can_state.h5
 Each policy gets its own block of reset seeds, starting at --seed-start. The held-out
 benchmark seeds (1000-1049) are refused.
 """
@@ -22,11 +25,12 @@ import numpy as np
 
 from envs.panda_lift.env import IMAGE_SIZE
 from envs.panda_lift.goal import DEFAULT_CAMERAS
-from world_model.data import POLICIES, check_seeds, collect_episode, write_episodes
+from world_model.data import DATA_ENVS, POLICIES, EpisodeWriter, check_seeds, collect_episode
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Collect Panda Lift rollouts for world-model training.")
+    parser = argparse.ArgumentParser(description="Collect rollouts for world-model training.")
+    parser.add_argument("--env", choices=DATA_ENVS, default="panda_lift")
     parser.add_argument("--episodes", type=int, default=20, help="Episodes per policy.")
     parser.add_argument("--policies", nargs="+", choices=POLICIES, default=list(POLICIES))
     parser.add_argument("--seed-start", type=int, default=0)
@@ -46,10 +50,12 @@ def main() -> None:
     parser.add_argument(
         "--state-only", action="store_true", help="Record state, cost and actions only (no cameras)."
     )
-    parser.add_argument("--output", type=Path, default=Path("results/panda_lift/data/lift.h5"))
+    parser.add_argument("--output", type=Path, help="Default: results/<env>/data/<env>.h5")
     args = parser.parse_args()
     if args.episodes < 1 or args.workers < 1:
         parser.error("--episodes and --workers must be positive")
+    if args.output is None:
+        args.output = Path(f"results/{args.env}/data/{args.env}.h5")
 
     jobs = [
         (args.seed_start + block * args.episodes + i, policy)
@@ -65,30 +71,34 @@ def main() -> None:
 
     cameras = () if args.state_only else tuple(args.cameras)
     collect = partial(
-        collect_episode, cameras=cameras, image_size=args.size,
+        collect_episode, env_name=args.env, cameras=cameras, image_size=args.size,
         noise=args.noise, gripper_flip=args.gripper_flip, goal_images=not args.no_goal_images,
         model_path=None if args.model_path is None else str(args.model_path),
     )
     print(f"Collecting {len(jobs)} episodes with {args.workers} workers", flush=True)
-    episodes = []
-    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+    # Episodes are written as they arrive; only a few numbers per episode stay in memory.
+    # The file gets its final name only once complete, so a stopped run leaves no partial file.
+    partial_path = args.output.with_name(args.output.name + ".partial")
+    stats = []
+    with EpisodeWriter(partial_path, cameras=cameras, image_size=args.size, noise=args.noise,
+                       gripper_flip=args.gripper_flip, model_path=args.model_path, env_name=args.env) as writer, \
+            ProcessPoolExecutor(max_workers=args.workers) as pool:
         for episode in pool.map(collect, *zip(*jobs)):
-            episodes.append(episode)
-            if len(episodes) % 10 == 0 or len(episodes) == len(jobs):
-                print(f"{len(episodes)}/{len(jobs)} episodes", flush=True)
+            writer.write(episode)
+            stats.append((episode.policy, episode.success, episode.cost.mean(), episode.state[:, 7].any()))
+            if len(stats) % 10 == 0 or len(stats) == len(jobs):
+                print(f"{len(stats)}/{len(jobs)} episodes", flush=True)
+    partial_path.replace(args.output)
 
-    write_episodes(args.output, episodes, cameras=cameras, image_size=args.size, noise=args.noise,
-                   gripper_flip=args.gripper_flip, model_path=args.model_path)
     for policy in args.policies:
-        group = [ep for ep in episodes if ep.policy == policy]
-        successes = sum(ep.success for ep in group)
+        group = [row for row in stats if row[0] == policy]
         print(
-            f"{policy}: {successes}/{len(group)} successes, "
-            f"mean cost {np.mean([ep.cost.mean() for ep in group]):.4f}, "
-            f"grasped in {np.mean([ep.state[:, 7].any() for ep in group]):.0%} of episodes"
+            f"{policy}: {sum(row[1] for row in group)}/{len(group)} successes, "
+            f"mean cost {np.mean([row[2] for row in group]):.4f}, "
+            f"grasped in {np.mean([row[3] for row in group]):.0%} of episodes"
         )
     size_mb = args.output.stat().st_size / 1e6
-    print(f"Saved {len(episodes)} episodes ({size_mb:.1f} MB) to {args.output}")
+    print(f"Saved {len(stats)} episodes ({size_mb:.1f} MB) to {args.output}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""! Learned Panda Lift dynamics on ground-truth state, used inside the same MPPI (ablation a).
+"""! Learned dynamics on ground-truth state, used inside the same MPPI (ablation a).
 
 The proposal's ablation (a) replaces pixels with ground-truth state, keeping everything
 else: a model learned from data predicts the next state, MPPI plans through it, and
@@ -15,6 +15,10 @@ Several models trained with different seeds form an ensemble (proposal section 3
 ablation b). The planner rolls out every member, averages their costs, and adds
 uncertainty_weight times how much the members disagree about where the cube and the
 end effector go, so MPPI avoids action sequences the models are unsure about.
+
+PickPlaceCan uses the same state layout (the can in place of the cube), so the same
+model and trainers apply. Its learned planner (LearnedCanModel) scores the learned
+rollouts with the PickPlaceCan baseline's own task cost, as Panda Lift uses cost (1).
 """
 
 from pathlib import Path
@@ -23,6 +27,7 @@ import numpy as np
 
 from envs.panda_lift.env import LiftState
 from mpc_baseline.models.base import MPCSetup
+from mpc_baseline.models.pick_place_can import AnalyticalCanModel
 
 INPUT_NAMES = (
     "ee_x", "ee_y", "ee_z", "cube_rel_x", "cube_rel_y", "cube_rel_z",
@@ -266,17 +271,114 @@ class LearnedLiftModel:
         return costs
 
 
+class LearnedGraspRollout:
+    """! Learned dynamics behind GraspRollout's interface, so task costs written for it apply.
+
+    It holds M members x K sequences and exposes them flattened to M*K rows: ee_pos,
+    obj_pos, ee_vel (M*K, 3), opening (M*K,), grasped (M*K,) bool, ee_to_obj_sq (M*K,).
+    step takes (M*K, 4) actions, member-major (the K actions tiled M times). spread sums,
+    per sequence and over steps, the members' variance of predicted object and
+    end-effector positions (m^2); it stays zero for a single model.
+    """
+
+    def __init__(self, model: StateDynamicsEnsemble, num_sequences: int, *, ee_pos, obj_pos, ee_vel,
+                 opening: float, grasped: bool):
+        m, k = len(model), num_sequences
+        self._model, self._m, self._k = model, m, k
+        self._ee = np.tile(np.float32(ee_pos), (m, k, 1))
+        self._obj = np.tile(np.float32(obj_pos), (m, k, 1))
+        self._vel = np.tile(np.float32(ee_vel), (m, k, 1))
+        self._opening = np.full((m, k), opening, dtype=np.float32)
+        self._grasp = np.full((m, k), float(grasped), dtype=np.float32)
+        self.spread = np.zeros(k)
+
+    def _flat(self, a: np.ndarray) -> np.ndarray:
+        return a.reshape(self._m * self._k, *a.shape[2:])
+
+    @property
+    def ee_pos(self) -> np.ndarray:
+        return self._flat(self._ee)
+
+    @property
+    def obj_pos(self) -> np.ndarray:
+        return self._flat(self._obj)
+
+    @property
+    def ee_vel(self) -> np.ndarray:
+        return self._flat(self._vel)
+
+    @property
+    def opening(self) -> np.ndarray:
+        return self._flat(self._opening)
+
+    @property
+    def grasped(self) -> np.ndarray:
+        return self._flat(self._grasp) > 0.5
+
+    @property
+    def ee_to_obj_sq(self) -> np.ndarray:
+        d = self.ee_pos - self.obj_pos
+        return np.einsum("ij,ij->i", d, d)
+
+    def step(self, action: np.ndarray) -> None:
+        action = np.asarray(action, dtype=np.float32).reshape(self._m, self._k, -1)
+        out = self._model.predict(features(self._ee, self._obj, self._opening, self._grasp, self._vel, action))
+        self._vel = out[..., 0:3]
+        self._ee = self._ee + self._vel
+        self._obj = self._obj + out[..., 3:6]
+        self._opening = np.clip(self._opening + out[..., 6], 0.0, MAX_OPENING_M)
+        self._grasp = np.clip(out[..., 7], 0.0, 1.0)
+        if self._m > 1:
+            self.spread += self._obj.var(axis=0).sum(axis=-1) + self._ee.var(axis=0).sum(axis=-1)
+
+
+class LearnedCanModel(AnalyticalCanModel):
+    """! PickPlaceCan task cost (the baseline's) on rollouts of learned dynamics or an ensemble.
+
+    Only the dynamics differ from the baseline. With an ensemble the cost is averaged
+    over members, plus uncertainty_weight times their summed disagreement.
+    """
+
+    def __init__(self, goal, *, model_path, uncertainty_weight: float = DEFAULT_UNCERTAINTY_WEIGHT,
+                 **cost_kwargs):
+        super().__init__(goal, **cost_kwargs)
+        self._model = _load_cached(model_path)
+        self._uncertainty_weight = uncertainty_weight
+
+    def score_sequences(self, state, actions: np.ndarray) -> np.ndarray:
+        m, k = len(self._model), actions.shape[0]
+        rollout = LearnedGraspRollout(
+            self._model, k, ee_pos=state.ee_pos, obj_pos=state.obj_pos, ee_vel=state.ee_vel,
+            opening=state.gripper_opening, grasped=state.grasped,
+        )
+        costs = self.score_rollout(rollout, np.tile(actions, (m, 1, 1))).reshape(m, k).mean(axis=0)
+        if m > 1 and self._uncertainty_weight:
+            costs = costs + self._uncertainty_weight * rollout.spread
+        return costs
+
+
+LEARNED_ENVS = ("panda_lift", "pick_place_can")
+
+
 def learned_setup(env_name: str, model_path, uncertainty_weight: float | None = None) -> MPCSetup:
     """! The env's MPPI settings with the learned model, so both planners share MPPI settings."""
-    if env_name != "panda_lift":
-        raise ValueError(f"Learned state dynamics exist only for panda_lift, not {env_name!r}")
-    from mpc_baseline.models.panda_lift import MPC_SETUP as ANALYTICAL
-
     weight = DEFAULT_UNCERTAINTY_WEIGHT if uncertainty_weight is None else uncertainty_weight
-    return MPCSetup(
-        make_model=LearnedLiftModel,
-        model_kwargs={
-            "model_path": str(model_path), "alpha": 1.0, "beta": 1e-4, "uncertainty_weight": weight,
-        },
-        mppi=ANALYTICAL.mppi,
-    )
+    if env_name == "panda_lift":
+        from mpc_baseline.models.panda_lift import MPC_SETUP as ANALYTICAL
+
+        return MPCSetup(
+            make_model=LearnedLiftModel,
+            model_kwargs={
+                "model_path": str(model_path), "alpha": 1.0, "beta": 1e-4, "uncertainty_weight": weight,
+            },
+            mppi=ANALYTICAL.mppi,
+        )
+    if env_name == "pick_place_can":
+        from mpc_baseline.models.pick_place_can import MPC_SETUP as ANALYTICAL
+
+        return MPCSetup(
+            make_model=LearnedCanModel,
+            model_kwargs={**ANALYTICAL.model_kwargs, "model_path": str(model_path), "uncertainty_weight": weight},
+            mppi=ANALYTICAL.mppi,
+        )
+    raise ValueError(f"Learned state dynamics exist for {LEARNED_ENVS}, not {env_name!r}")

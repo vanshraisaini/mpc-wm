@@ -79,6 +79,14 @@ class AnalyticalCanModel:
             grasped=state.grasped,
             rest_height=self._goal[2],
         )
+        return self.score_rollout(rollout, actions)
+
+    def score_rollout(self, rollout, actions: np.ndarray) -> np.ndarray:
+        """! Summed post-step costs while stepping rollout through actions (K, H, 4).
+
+        rollout is a GraspRollout or any object with the same attributes and step method,
+        so a learned dynamics model can be scored with exactly this task cost.
+        """
         costs = np.zeros(actions.shape[0])
         dropped = np.zeros(actions.shape[0], dtype=bool)
         # Without history, an aligned gripper already below hover height counts as cleared.
