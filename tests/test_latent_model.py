@@ -119,6 +119,19 @@ class TestLatentWorldModel(unittest.TestCase):
         self.assertEqual((tuned.model_kwargs["goal_weight"], tuned.model_kwargs["cost_weight"]), (0.5, 2.0))
         self.assertEqual(tuned.env_kwargs, setup.env_kwargs)
 
+    def test_final_step_goal_distance_changes_the_scores(self):
+        from envs.panda_lift import LiftEnv
+        from world_model.latent import LatentLiftModel
+
+        env = LiftEnv(1002, image_cameras=CAMERAS)
+        self.addCleanup(env.close)
+        state, goal = env.reset()
+        actions = np.sign(np.random.default_rng(5).uniform(-1, 1, (6, 4, 4)))
+        summed = LatentLiftModel(goal, model_path=self.path, cost_weight=0.0).score_sequences(state, actions)
+        final = LatentLiftModel(goal, model_path=self.path, cost_weight=0.0, goal_final=1).score_sequences(state, actions)
+        self.assertEqual(final.shape, summed.shape)
+        self.assertFalse(np.allclose(final, summed))
+
     def test_setup_renders_cameras_and_scores_sequences(self):
         from envs.panda_lift import LiftEnv
         from world_model.latent import LatentLiftModel

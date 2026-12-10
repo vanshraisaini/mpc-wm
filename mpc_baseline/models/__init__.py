@@ -38,9 +38,12 @@ def get_mpc_setup(env_name: str, model_path=None, uncertainty_weight=None, model
 
 def _base_setup(env_name: str, model_path, uncertainty_weight) -> MPCSetup:
     if model_path is not None:
+        from world_model.dino_state import dino_state_setup, is_dino_state_model
         from world_model.latent import is_latent_model, latent_setup
         from world_model.state_model import learned_setup
 
+        if is_dino_state_model(model_path):
+            return dino_state_setup(env_name, model_path, uncertainty_weight)
         if is_latent_model(model_path):
             return latent_setup(env_name, model_path, uncertainty_weight)
         return learned_setup(env_name, model_path, uncertainty_weight)

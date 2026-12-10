@@ -364,10 +364,17 @@ class LatentLiftModel:
 
     The current z comes from the camera images and proprioception in the state; the
     privileged fields of the state are ignored.
+
+    goal_final 0 adds the latent goal distance at every step of the horizon; goal_final 1
+    adds it only at the last step (times the horizon length, so goal_weight keeps its
+    scale), as in DINO-WM's planning objective. Summed over the horizon, it penalizes
+    every step of a plan that goes down to the cube, because the arm low at the cube looks
+    unlike the goal image (arm up, cube held), so hovering in the goal pose wins.
     """
 
     def __init__(self, goal: np.ndarray, *, model_path, goal_weight: float = 1.0,
-                 cost_weight: float = 1.0, beta: float = 1e-4, uncertainty_weight: float = 0.0):
+                 cost_weight: float = 1.0, beta: float = 1e-4, uncertainty_weight: float = 0.0,
+                 goal_final: float = 0.0):
         self._model = load_cached(model_path)
         space = self._model.space
         self._encoder = get_encoder(space.size, space.grid, space.pretrained)
@@ -376,14 +383,18 @@ class LatentLiftModel:
         self._z_goal = space.project(feats, proprio[None])[0]
         self._goal_weight, self._cost_weight = goal_weight, cost_weight
         self._beta, self._uncertainty_weight = beta, uncertainty_weight
+        self._goal_final = bool(goal_final)
 
     def score_sequences(self, state, actions: np.ndarray) -> np.ndarray:
         space = self._model.space
         z0 = space.encode_state(state, self._encoder)
         costs = np.zeros(actions.shape[0])
-        for z, action in self._model.rollout(z0, actions):
+        horizon = actions.shape[1]
+        for step, (z, action) in enumerate(self._model.rollout(z0, actions)):
             m, k, d = z.shape
             goal_term = space.kappa * space.distance(z, self._z_goal).mean(axis=0)
+            if self._goal_final:
+                goal_term = goal_term * horizon if step == horizon - 1 else 0.0
             predicted = self._model.predict_cost(z).mean(axis=0)
             costs += (
                 self._goal_weight * goal_term

@@ -253,7 +253,39 @@ hover in the goal image's pose without the cube (the arm dominates the image; th
 small); without it the arm wanders off. 0.3 / 1 is the default; override it with
 `--model-kwarg goal_weight=0.5 cost_weight=1` in evaluate or benchmark.
 
+`--model-kwarg goal_final=1` adds the latent goal distance only at the last step of the
+horizon, as in DINO-WM's objective, instead of at every step. A probe showed z holds the
+cube's position (0.7 cm) and the predictor imagines real lifts (5.4 cm predicted versus
+6.4 cm true), yet planning hovered above the cube: summed over the horizon, the goal term
+penalizes every step of going down to grasp, since the arm low at the cube looks unlike
+the goal image.
+
 The planner renders the goal image in a separate Python process. Rendering it in a
 second simulator inside the planning process corrupted the episode's camera on macOS
 (it returned noise from then on), so the planner saw garbage and every episode failed
 the same way, while offline checks on recorded data looked fine.
+
+## DINOv2 state planner: DINOv2 sees the cube, the learned state model plans
+
+Probes showed that the DINOv2 latent holds the cube's position relative to the gripper
+(0.7 cm median error) and the grasp (98%), and that the latent predictor imagines real
+lifts, yet latent MPPI fumbled the grasp (12% on held-out seeds). This planner keeps the
+DINOv2 features but reads them out into the two quantities only a camera can supply, the
+cube's position and whether it is grasped, with a linear readout trained on simulator
+labels (state is never used at test time). The gripper's position, opening and velocity
+come from proprioception. The estimated state is planned with the learned multi-step
+state model of ablation (a) through the same MPPI and cost (1), and the goal position is
+read from the goal image the same way.
+
+```bash
+# Multi-step state dynamics (ablation a), if not trained yet
+python -m scripts.train_state_dynamics --trainer multistep \
+  --data results/panda_lift/data/lift_state.h5 results/panda_lift/data/lift_state_offset.h5 \
+  --output results/panda_lift/models/ms.npz
+# Readout on the cached DINOv2 features (same image data, same order as when encoded)
+python -m scripts.train_dino_readout --features results/panda_lift/models/dino_wm \
+  --data results/panda_lift/data/lift_images.h5 results/panda_lift/data/lift_images_offset.h5 \
+  --dynamics results/panda_lift/models/ms.npz --output results/panda_lift/models/dino_state
+OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
+  --model-path results/panda_lift/models/dino_state
+```
