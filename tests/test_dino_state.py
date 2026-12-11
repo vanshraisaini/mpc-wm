@@ -22,7 +22,7 @@ class TestDinoStatePlanner(unittest.TestCase):
     def setUpClass(cls):
         from world_model.data import collect_episode
         from world_model.dino_state import fit_readout
-        from world_model.latent import get_encoder
+        from world_model.dino_features import get_encoder
         from world_model.state_model import StateDynamicsMLP, transitions_from_episodes
 
         cls.encoder = get_encoder(56, 2, pretrained=False, device="cpu")

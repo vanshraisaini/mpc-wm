@@ -1,12 +1,11 @@
 """! Train the DINOv2 object readout for the DINOv2 state planner (world_model.dino_state).
 
-Run from the repository root, reusing the DINOv2 features cached by train_latent_world_model
-and a learned state dynamics model from train_state_dynamics:
+Run from the repository root with a learned state dynamics model from train_state_dynamics.
+The images are encoded with frozen DINOv2 once and cached in --features/features.h5:
     python -m scripts.train_dino_readout --features results/panda_lift/models/dino_wm \
         --data results/panda_lift/data/lift_images.h5 results/panda_lift/data/lift_images_offset.h5 \
         --dynamics results/panda_lift/models/ms.npz --output results/panda_lift/models/dino_state
-If --features has no features.h5 yet, the images are encoded with frozen DINOv2 into it
-first, so PickPlaceCan needs no latent model:
+PickPlaceCan works the same way (its readout uses --head mlp):
     python -m scripts.train_dino_readout --features results/pick_place_can/models/dino_features \
         --data results/pick_place_can/data/can_images.h5 \
         --dynamics results/pick_place_can/models/ms.npz --output results/pick_place_can/models/dino_state
@@ -24,7 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from world_model.dino_state import fit_readout_projected
-from world_model.latent import fit_pca
+from world_model.dino_features import fit_pca
 
 # Frames sampled across training episodes for each camera's PCA, as in fit_readout.
 MAX_PCA_FRAMES = 30000
@@ -33,12 +32,14 @@ MAX_PCA_FRAMES = 30000
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train the DINOv2 cube readout.")
     parser.add_argument("--features", type=Path, default=Path("results/panda_lift/models/dino_wm"),
-                        help="Directory holding features.h5 from train_latent_world_model.")
+                        help="Directory for the cached DINOv2 features (features.h5).")
     parser.add_argument("--data", type=Path, nargs="+", required=True)
     parser.add_argument("--dynamics", type=Path, nargs="+", required=True,
                         help="Learned state dynamics (.npz), one per --output.")
     parser.add_argument("--pca-dim", type=int, default=256)
     parser.add_argument("--alpha", type=float, default=1.0, help="Ridge regularization.")
+    parser.add_argument("--head", choices=("linear", "mlp"), default="linear",
+                        help="linear (ridge) readout, or a small neural network (mlp) on the same features.")
     parser.add_argument("--dino-size", type=int, default=224, help="DINOv2 input size, when encoding.")
     parser.add_argument("--grid", type=int, default=4, help="Patch pooling grid, when encoding.")
     parser.add_argument("--device", default="auto", help="DINOv2 device when encoding: auto, cpu, cuda, mps.")
@@ -52,7 +53,7 @@ def main() -> None:
 
     import h5py
 
-    from scripts.train_latent_world_model import encode_files
+    from world_model.dino_features import encode_files
     from scripts.train_state_dynamics import data_env
 
     env_name = data_env(args.data)
@@ -103,7 +104,8 @@ def main() -> None:
     train = [ep for i, ep in enumerate(episodes) if i % 10]
     print(f"Fitting the readout on {len(train)} episodes, checking on {len(val)}", flush=True)
     readout = fit_readout_projected(train, pca, cameras=cameras, alpha=args.alpha,
-                                    size=config["size"], grid=config["grid"], pretrained=config["pretrained"])
+                                    size=config["size"], grid=config["grid"], pretrained=config["pretrained"],
+                                    head=args.head, device="cpu")
 
     pred = np.concatenate([readout.predict_projected(ep["proj"], ep["proprio"]) for ep in val])
     true = np.concatenate([np.concatenate([ep["state"][:, 3:6] - ep["state"][:, 0:3], ep["state"][:, 7:8]], 1) for ep in val])

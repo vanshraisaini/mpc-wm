@@ -201,109 +201,61 @@ center that sometimes holds looks like "the cube rises partway", and MPPI hovers
 the cube opening and closing the gripper. H=5 keeps grasp outcomes sharp. Confirm with
 the full benchmark before relying on these 20-seed numbers.
 
-## Latent world model on DINOv2 features (proposal section 3, DINO-WM style)
+## Method 2: MPPI with a learned world model and the ensemble penalty
 
-The main method: plan from camera images with no object poses at test time. Frozen
-DINOv2 (ViT-S/14) encodes each camera image; its patch features are averaged into a
-4×4 grid (keeps where things are) and PCA compresses each camera to 64 numbers; with
-proprioception that is z. An MLP predicts the next z from z and the action (multi-step
-loss, 5 steps), a cost head predicts cost (1) from z, and the same MPPI plans in z
-towards z_goal, the encoding of the goal image (cube placed under the goal and lifted
-in the simulator). Differences from DINO-WM (arXiv 2411.04983), all for real-time MPPI:
-pooled patches + PCA instead of all 196 patches, an MLP instead of their 19M-parameter
-transformer (their CEM planner takes about 53 s per call on an A6000), MPPI cost summed
-over the horizon plus the cost head (proposal equation 3) instead of final-step distance
-only. Like DINO-WM there is no decoder in training (their ablation found it hurt).
+Plans from camera images, with no object poses at test time. At every step the two 84×84
+cameras (agentview and eye-in-hand) go through frozen DINOv2 (ViT-S/14, patch features
+averaged on a 4×4 grid, PCA to 256 per camera). An encoder head, fit with simulator labels
+(training only), maps them and proprioception to the object's offset from the gripper and
+the grasp. Three dynamics models (training seeds 0, 1, 2, multi-step loss, 60 epochs) roll
+each candidate out, and the baseline's MPPI and task cost score them, averaged over the
+three models plus the ensemble penalty: 30 times their disagreement about where the
+object and end effector go. The goal is read from a goal image rendered by setting the
+simulator to the goal state (`envs/*/goal.py`), in a separate process (see
+`world_model.dino_features.render_goal_isolated`).
+
+| | Panda Lift | PickPlaceCan |
+|---|---|---|
+| run script | `scripts/lift_method2.sh` | `scripts/pick_can_method2.sh` |
+| model | `results/panda_lift/models/dino_state60_avg` | `results/pick_place_can/models/dino_state60_mlp` |
+| encoder head | linear (ridge) | small neural network (`--head mlp`) |
+| extra settings | none | `--model-kwarg smooth=0.7 align_radius=0.01` |
+| held-out benchmark (900 episodes) | 789/900 (baseline 798/900) | 673/900 (baseline 840/900) |
+
+PickPlaceCan also needs two built-in changes: a free can moves in the predictions only
+when the end effector is within 5 cm of it (`CAN_CONTACT_RADIUS_M` in
+`world_model/state_model.py`; without it MPPI chased predicted drift of a can nobody
+touched), and the goal image shows the can settled at the center of its compartment.
 
 ```bash
-pip install torch timm
-# 1. Image episodes with goal images (about 3 MB each)
-OPENBLAS_NUM_THREADS=1 python -m scripts.collect_data --episodes 50 \
-  --policies random scripted noisy_scripted offset_grasp --noise 0.6 --workers 6 \
-  --output results/panda_lift/data/lift_images.h5
-# 2. Encode with DINOv2 (cached in the model folder), fit PCA, train predictor and cost head
-python -m scripts.train_latent_world_model --data results/panda_lift/data/lift_images.h5
-# 3. Plan with it: pass the model folder
+pip install torch timm h5py scikit-learn
+# Everything, each step skipped when its output exists (the Lift models are in the repo)
+caffeinate -i bash scripts/lift_method2.sh 2>&1 | tee results/lift_method2.log
+caffeinate -i bash scripts/pick_can_method2.sh 2>&1 | tee results/pick_can_method2.log
+
+# A few episodes with videos
 OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
-  --model-path results/panda_lift/models/dino_wm
-OPENBLAS_NUM_THREADS=1 python -m scripts.benchmark --env panda_lift --workers 2 \
-  --conditions nominal mass_4x --model-path results/panda_lift/models/dino_wm
+  --model-path results/panda_lift/models/dino_state60_avg --uncertainty-weight 30 \
+  --video-dir results/panda_lift/videos_method2
+OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env pick_place_can --policy mppi --episodes 3 \
+  --model-path results/pick_place_can/models/dino_state60_mlp --uncertainty-weight 30 \
+  --model-kwarg smooth=0.7 align_radius=0.01 --video-dir results/pick_place_can/videos_method2
 ```
 
-The DINOv2 weights download from Hugging Face on first use. `--seeds 0 1 2` trains an
-ensemble (`--uncertainty-weight` sets its penalty at planning time), `--dino-size 112`
-encodes 4× faster at lower resolution, and `--device` picks cuda, mps or cpu. Training
-prints how well the latent goal distance tracks the true cost and the cost head's R² on
-held-back episodes: check both before benchmarking. Then check the predictor:
+On a Mac set `MUJOCO_GL=cgl` and `OPENBLAS_NUM_THREADS=1` (the scripts do), or the
+benchmark workers hang. DINOv2 runs on the Apple GPU when available; policy time is about
+185 ms median, so method 2 does not meet the 50 ms control period.
 
-```bash
-python -m scripts.diagnose_latent_model --model results/panda_lift/models/dino_wm
-```
+### Ablations and analysis
 
-It rolls z forward 1, 5 and 14 steps on held-back episodes and compares the predicted
-gripper position and z with predicting no change at all. Planning keeps predicted z
-inside the range seen in training and the cost head inside the range of real costs: a
-first model without these guards drove the arm 75–87 cm away from the cube, into states
-the model had never seen, where it predicted near-zero cost.
-
-Cost (3) weighs the latent goal distance against the cost head. On 8 development seeds
-(5–12), goal weight 0.3 with cost weight 1 succeeded 4/8; 0.1 and 0.5 succeeded 1/8 each,
-and goal weight 1 with cost weight 3 or 10 did not lift. A strong goal term makes the arm
-hover in the goal image's pose without the cube (the arm dominates the image; the cube is
-small); without it the arm wanders off. 0.3 / 1 is the default; override it with
-`--model-kwarg goal_weight=0.5 cost_weight=1` in evaluate or benchmark.
-
-`--model-kwarg goal_final=1` adds the latent goal distance only at the last step of the
-horizon, as in DINO-WM's objective, instead of at every step. A probe showed z holds the
-cube's position (0.7 cm) and the predictor imagines real lifts (5.4 cm predicted versus
-6.4 cm true), yet planning hovered above the cube: summed over the horizon, the goal term
-penalizes every step of going down to grasp, since the arm low at the cube looks unlike
-the goal image.
-
-The planner renders the goal image in a separate Python process. Rendering it in a
-second simulator inside the planning process corrupted the episode's camera on macOS
-(it returned noise from then on), so the planner saw garbage and every episode failed
-the same way, while offline checks on recorded data looked fine.
-
-## DINOv2 state planner: DINOv2 sees the cube, the learned state model plans
-
-Probes showed that the DINOv2 latent holds the cube's position relative to the gripper
-(0.7 cm median error) and the grasp (98%), and that the latent predictor imagines real
-lifts, yet latent MPPI fumbled the grasp (12% on held-out seeds). This planner keeps the
-DINOv2 features but reads them out into the two quantities only a camera can supply, the
-cube's position and whether it is grasped, with a linear readout trained on simulator
-labels (state is never used at test time). The gripper's position, opening and velocity
-come from proprioception. The estimated state is planned with the learned multi-step
-state model of ablation (a) through the same MPPI and cost (1), and the goal position is
-read from the goal image the same way.
-
-```bash
-# Multi-step state dynamics (ablation a), if not trained yet
-python -m scripts.train_state_dynamics --trainer multistep \
-  --data results/panda_lift/data/lift_state.h5 results/panda_lift/data/lift_state_offset.h5 \
-  --output results/panda_lift/models/ms.npz
-# Readout on the cached DINOv2 features (same image data, same order as when encoded)
-python -m scripts.train_dino_readout --features results/panda_lift/models/dino_wm \
-  --data results/panda_lift/data/lift_images.h5 results/panda_lift/data/lift_images_offset.h5 \
-  --dynamics results/panda_lift/models/ms.npz --output results/panda_lift/models/dino_state
-OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
-  --model-path results/panda_lift/models/dino_state
-```
-
-### Which part of latent planning fails: predictor or latent goal cost
-
-The latent planner (latent predictor plus cost (3)) reached 2/12 on development seeds
-13–24, and the DINOv2 state planner (state dynamics plus cost (1)) 9/12. To separate the
-two changes, `--model-kwarg state_cost=1` keeps the latent predictor but scores each
-predicted z with cost (1): the gripper position is the proprioception part of z, and the
-cube position is read out of z by a linear readout fit with simulator labels.
-
-```bash
-python -m scripts.train_z_readout --model results/panda_lift/models/dino_wm \
-  --data results/panda_lift/data/lift_images.h5 results/panda_lift/data/lift_images_offset.h5
-OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
-  --model-path results/panda_lift/models/dino_wm --model-kwarg state_cost=1
-```
-
-Close to 9/12 means the latent goal cost was the problem; close to 2/12 means the latent
-predictor was.
+- Ablation (a), learned dynamics on ground-truth state: pass the dynamics file itself,
+  `--model-path results/<env>/models/ms60.npz` (the ensemble) or `ms60_s<seed>.npz` (one
+  model), to evaluate or benchmark.
+- Ablation (b), with versus without the ensemble penalty: `--uncertainty-weight 0` keeps
+  the three models' average cost without the penalty.
+- Ensemble penalty sweep on PickPlaceCan, development seeds 800–823 only (never the
+  held-out seeds), penalties 0, 30, 60 and 100:
+  `python -m scripts.penalty_sweep_can 2>&1 | tee results/pick_place_can/penalty_sweep.log`
+- Where PickPlaceCan failures happen (never left the start bin, lost on the way, near the
+  goal), from a finished benchmark's `episodes.csv`:
+  `python -m scripts.failure_breakdown results/pick_place_can/bench_full_dino_state60_mlp`

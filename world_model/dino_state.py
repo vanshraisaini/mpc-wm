@@ -28,19 +28,32 @@ from pathlib import Path
 import numpy as np
 
 from mpc_baseline.models.base import MPCSetup
-from world_model.latent import fit_pca, get_encoder, render_goal_isolated
+from world_model.dino_features import fit_pca, get_encoder, render_goal_isolated
 
 
 class CubeReadout:
     """! Linear readout from DINOv2 grid features (PCA per camera) and proprio to cube offset and grasp."""
 
-    def __init__(self, cameras, pca, x_mean, x_std, coef, intercept, *, size, grid, pretrained, metadata=None):
+    def __init__(self, cameras, pca, x_mean, x_std, coef, intercept, *, size, grid, pretrained, metadata=None,
+                 mlp=None):
+        """! mlp, when given, is a list of (weight (out, in), bias) layers with ReLU between them,
+        used in place of the linear coef and intercept (a nonlinear readout)."""
         self.cameras = tuple(cameras)
         self.pca = {c: (np.asarray(m, np.float32), np.asarray(v, np.float32)) for c, (m, v) in pca.items()}
         self.x_mean, self.x_std = np.asarray(x_mean, np.float32), np.asarray(x_std, np.float32)
         self.coef, self.intercept = np.asarray(coef, np.float32), np.asarray(intercept, np.float32)
+        self.mlp = [(np.asarray(w, np.float32), np.asarray(b, np.float32)) for w, b in mlp] if mlp else None
         self.size, self.grid, self.pretrained = size, grid, pretrained
         self.metadata = dict(metadata or {})
+
+    def _head(self, x: np.ndarray) -> np.ndarray:
+        if self.mlp is None:
+            return x @ self.coef.T + self.intercept
+        for i, (w, b) in enumerate(self.mlp):
+            x = x @ w.T + b
+            if i < len(self.mlp) - 1:
+                x = np.maximum(x, 0.0)
+        return x
 
     def project(self, feats: dict) -> dict:
         """! Each camera's DINOv2 features projected onto its PCA directions."""
@@ -55,11 +68,11 @@ class CubeReadout:
 
     def predict(self, feats: dict, proprio: np.ndarray) -> np.ndarray:
         """! (N, 4): cube position minus gripper position (m), then grasp score (about 0 or 1)."""
-        return self.inputs(feats, proprio) @ self.coef.T + self.intercept
+        return self._head(self.inputs(feats, proprio))
 
     def predict_projected(self, projected: dict, proprio: np.ndarray) -> np.ndarray:
         """! predict, from features already projected with project."""
-        return self._standardize(projected, proprio) @ self.coef.T + self.intercept
+        return self._head(self._standardize(projected, proprio))
 
     def estimate(self, images: dict, proprio: np.ndarray, encoder) -> tuple[np.ndarray, float]:
         """! (cube position minus gripper position (m), grasp score) for one observation."""
@@ -73,8 +86,10 @@ class CubeReadout:
         arrays = dict(x_mean=self.x_mean, x_std=self.x_std, coef=self.coef, intercept=self.intercept)
         for c, (m, v) in self.pca.items():
             arrays[f"pca_mean_{c}"], arrays[f"pca_components_{c}"] = m, v
+        for i, (w, b) in enumerate(self.mlp or []):
+            arrays[f"mlp_w{i}"], arrays[f"mlp_b{i}"] = w, b
         meta = dict(self.metadata, cameras=list(self.cameras), size=self.size, grid=self.grid,
-                    pretrained=self.pretrained)
+                    pretrained=self.pretrained, mlp_layers=len(self.mlp or []))
         np.savez(directory / "readout.npz", **arrays, meta=json.dumps(meta))
 
     @classmethod
@@ -82,8 +97,10 @@ class CubeReadout:
         with np.load(Path(directory) / "readout.npz") as data:
             meta = json.loads(str(data["meta"]))
             pca = {c: (data[f"pca_mean_{c}"], data[f"pca_components_{c}"]) for c in meta["cameras"]}
+            mlp = [(data[f"mlp_w{i}"], data[f"mlp_b{i}"]) for i in range(meta.get("mlp_layers", 0))]
             return cls(meta["cameras"], pca, data["x_mean"], data["x_std"], data["coef"], data["intercept"],
-                       size=meta["size"], grid=meta["grid"], pretrained=meta["pretrained"], metadata=meta)
+                       size=meta["size"], grid=meta["grid"], pretrained=meta["pretrained"], metadata=meta,
+                       mlp=mlp or None)
 
 
 def fit_readout(train, *, cameras, pca_dim: int = 256, alpha: float = 1.0, size: int, grid: int,
@@ -106,8 +123,65 @@ def fit_readout(train, *, cameras, pca_dim: int = 256, alpha: float = 1.0, size:
                                  pretrained=pretrained)
 
 
+def fit_mlp_head(x: np.ndarray, targets: np.ndarray, *, hidden=(512, 512), epochs: int = 40, seed: int = 0,
+                 device: str = "cpu") -> list:
+    """! Fit a small ReLU network from standardized inputs to (offset (m), grasp); return its layers.
+
+    Offsets are learned in centimeters so both outputs have similar scale; the last layer is
+    rescaled afterwards so the network outputs meters. The epoch with the lowest error on a
+    held-back tenth of the rows is kept.
+    """
+    import torch
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    y = targets.astype(np.float32).copy()
+    y[:, :3] *= 100.0
+    order = rng.permutation(len(x))
+    n_val = max(1, len(x) // 10)
+    val, tr = order[:n_val], order[n_val:]
+    xt, yt = torch.from_numpy(x.astype(np.float32)), torch.from_numpy(y)
+    sizes = [x.shape[1], *hidden, y.shape[1]]
+    layers = []
+    for i in range(len(sizes) - 1):
+        layers.append(torch.nn.Linear(sizes[i], sizes[i + 1]))
+        if i < len(sizes) - 2:
+            layers.append(torch.nn.ReLU())
+    net = torch.nn.Sequential(*layers).to(device)
+    opt = torch.optim.Adam(net.parameters(), lr=1e-3, weight_decay=1e-5)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, epochs)
+    best, best_state = np.inf, None
+    for epoch in range(epochs):
+        net.train()
+        for i in range(0, len(tr), 2048):
+            idx = torch.from_numpy(tr[i:i + 2048])
+            xb, yb = xt[idx].to(device), yt[idx].to(device)
+            loss = torch.nn.functional.mse_loss(net(xb), yb)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+        sched.step()
+        rng.shuffle(tr)
+        net.eval()
+        with torch.no_grad():
+            v = torch.nn.functional.mse_loss(net(xt[val].to(device)), yt[val].to(device)).item()
+        if v < best:
+            best, best_state = v, {k: t.detach().cpu().clone() for k, t in net.state_dict().items()}
+        if (epoch + 1) % 5 == 0:
+            print(f"  readout network epoch {epoch + 1}/{epochs}  held-back loss {v:.3f}", flush=True)
+    net.load_state_dict(best_state)
+    linear = [m for m in net if isinstance(m, torch.nn.Linear)]
+    out = [(m.weight.detach().cpu().numpy(), m.bias.detach().cpu().numpy()) for m in linear]
+    w, b = out[-1]
+    w, b = w.copy(), b.copy()
+    w[:3] /= 100.0
+    b[:3] /= 100.0
+    out[-1] = (w, b)
+    return out
+
+
 def fit_readout_projected(train, pca: dict, *, cameras, alpha: float = 1.0, size: int, grid: int,
-                          pretrained: bool) -> CubeReadout:
+                          pretrained: bool, head: str = "linear", device: str = "cpu") -> CubeReadout:
     """! Ridge regression on features already projected with pca; train holds proj, proprio, state.
 
     Projecting each episode as it is read keeps only pca_dim numbers per camera and frame in
@@ -123,9 +197,12 @@ def fit_readout_projected(train, pca: dict, *, cameras, alpha: float = 1.0, size
         np.concatenate([ep["state"][:, 3:6] - ep["state"][:, 0:3], ep["state"][:, 7:8]], axis=1) for ep in train
     ])
     x_mean, x_std = raw.mean(0), raw.std(0) + 1e-6
-    ridge = Ridge(alpha=alpha).fit((raw - x_mean) / x_std, targets)
+    x = (raw - x_mean) / x_std
+    ridge = Ridge(alpha=alpha).fit(x, targets)
+    mlp = fit_mlp_head(x, targets, device=device) if head == "mlp" else None
     return CubeReadout(cameras, pca, x_mean, x_std, ridge.coef_, ridge.intercept_,
-                       size=size, grid=grid, pretrained=pretrained)
+                       size=size, grid=grid, pretrained=pretrained, mlp=mlp,
+                       metadata={"readout_head": head})
 
 
 _READOUTS: dict[str, CubeReadout] = {}
@@ -150,9 +227,20 @@ class DinoStateModel:
     to the env's learned planner (world_model.state_model.learned_setup).
     """
 
+    # A new estimate farther than this (m) from the smoothed one restarts the smoothing, since
+    # the object really moved (pushed or dropped).
+    SMOOTH_RESET_M = 0.04
+
     def __init__(self, goal: np.ndarray, *, model_path, dynamics_path, env_name: str = "panda_lift",
-                 goal_from_image: float = 1.0, uncertainty_weight: float = 10.0, **inner_kwargs):
+                 goal_from_image: float = 1.0, uncertainty_weight: float = 10.0, smooth: float = 0.0,
+                 **inner_kwargs):
+        """! smooth in [0, 1): while the object is free, its estimated position is a running
+        average that keeps this fraction of the previous estimate each step (0 turns it off).
+        A free object does not move, so averaging removes frame-to-frame readout jitter."""
         from world_model.state_model import learned_setup
+
+        self._smooth = float(smooth)
+        self._obj_estimate = None
 
         self._readout = load_readout(model_path)
         self._encoder = get_encoder(self._readout.size, self._readout.grid, self._readout.pretrained)
@@ -168,8 +256,16 @@ class DinoStateModel:
     def estimated_state(self, state):
         offset, grasp = self._readout.estimate(state.images, state.proprio, self._encoder)
         field = "cube_pos" if hasattr(state, "cube_pos") else "can_pos"
+        grasped = bool(grasp > 0.5)
+        obj = state.ee_pos + offset
+        if self._smooth > 0.0:
+            previous = self._obj_estimate
+            if (not grasped and previous is not None
+                    and np.linalg.norm(obj - previous) < self.SMOOTH_RESET_M):
+                obj = self._smooth * previous + (1.0 - self._smooth) * obj
+            self._obj_estimate = None if grasped else obj
         return dataclasses.replace(
-            state, **{field: state.ee_pos + offset}, grasped=bool(grasp > 0.5), images=None, proprio=None,
+            state, **{field: obj}, grasped=grasped, images=None, proprio=None,
         )
 
     def score_sequences(self, state, actions: np.ndarray) -> np.ndarray:

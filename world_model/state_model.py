@@ -282,9 +282,10 @@ class LearnedGraspRollout:
     """
 
     def __init__(self, model: StateDynamicsEnsemble, num_sequences: int, *, ee_pos, obj_pos, ee_vel,
-                 opening: float, grasped: bool):
+                 opening: float, grasped: bool, contact_radius: float | None = None):
         m, k = len(model), num_sequences
         self._model, self._m, self._k = model, m, k
+        self._contact_radius = contact_radius
         self._ee = np.tile(np.float32(ee_pos), (m, k, 1))
         self._obj = np.tile(np.float32(obj_pos), (m, k, 1))
         self._vel = np.tile(np.float32(ee_vel), (m, k, 1))
@@ -323,11 +324,20 @@ class LearnedGraspRollout:
     def step(self, action: np.ndarray) -> None:
         action = np.asarray(action, dtype=np.float32).reshape(self._m, self._k, -1)
         out = self._model.predict(features(self._ee, self._obj, self._opening, self._grasp, self._vel, action))
+        was_held = self._grasp > 0.5
         self._vel = out[..., 0:3]
         self._ee = self._ee + self._vel
-        self._obj = self._obj + out[..., 3:6]
+        obj_delta = out[..., 3:6]
+        grasp = np.clip(out[..., 7], 0.0, 1.0)
+        if self._contact_radius is not None:
+            # A free object moves only when the gripper is touching it, and can only be
+            # grasped there, as the analytical model assumes.
+            far = np.linalg.norm(self._ee - self._obj, axis=-1) > self._contact_radius
+            obj_delta = np.where((far & ~was_held)[..., None], 0.0, obj_delta)
+            grasp = np.where(far & ~was_held, 0.0, grasp)
+        self._obj = self._obj + obj_delta
         self._opening = np.clip(self._opening + out[..., 6], 0.0, MAX_OPENING_M)
-        self._grasp = np.clip(out[..., 7], 0.0, 1.0)
+        self._grasp = grasp
         if self._m > 1:
             self.spread += self._obj.var(axis=0).sum(axis=-1) + self._ee.var(axis=0).sum(axis=-1)
 
@@ -340,16 +350,19 @@ class LearnedCanModel(AnalyticalCanModel):
     """
 
     def __init__(self, goal, *, model_path, uncertainty_weight: float = DEFAULT_UNCERTAINTY_WEIGHT,
-                 **cost_kwargs):
+                 contact_radius: float | None = None, **cost_kwargs):
+        """! contact_radius (m), when set, keeps a free can still in the learned rollouts unless
+        the end effector is within that distance of it (see LearnedGraspRollout)."""
         super().__init__(goal, **cost_kwargs)
         self._model = _load_cached(model_path)
         self._uncertainty_weight = uncertainty_weight
+        self._contact_radius = contact_radius
 
     def score_sequences(self, state, actions: np.ndarray) -> np.ndarray:
         m, k = len(self._model), actions.shape[0]
         rollout = LearnedGraspRollout(
             self._model, k, ee_pos=state.ee_pos, obj_pos=state.obj_pos, ee_vel=state.ee_vel,
-            opening=state.gripper_opening, grasped=state.grasped,
+            opening=state.gripper_opening, grasped=state.grasped, contact_radius=self._contact_radius,
         )
         costs = self.score_rollout(rollout, np.tile(actions, (m, 1, 1))).reshape(m, k).mean(axis=0)
         if m > 1 and self._uncertainty_weight:
@@ -358,6 +371,11 @@ class LearnedCanModel(AnalyticalCanModel):
 
 
 LEARNED_ENVS = ("panda_lift", "pick_place_can")
+# PickPlaceCan: a free can moves in the learned rollouts only when the end effector is this
+# close (m). Without it the learned model lets the untouched can drift slightly with the arm,
+# and since the can starts about 0.5 m from its goal, MPPI chased that drift instead of
+# reaching for the can (true-state planner 0/2 on reset seed 800).
+CAN_CONTACT_RADIUS_M = 0.05
 
 
 def learned_setup(env_name: str, model_path, uncertainty_weight: float | None = None) -> MPCSetup:
@@ -378,7 +396,10 @@ def learned_setup(env_name: str, model_path, uncertainty_weight: float | None = 
 
         return MPCSetup(
             make_model=LearnedCanModel,
-            model_kwargs={**ANALYTICAL.model_kwargs, "model_path": str(model_path), "uncertainty_weight": weight},
+            model_kwargs={
+                **ANALYTICAL.model_kwargs, "model_path": str(model_path), "uncertainty_weight": weight,
+                "contact_radius": CAN_CONTACT_RADIUS_M,
+            },
             mppi=ANALYTICAL.mppi,
         )
     raise ValueError(f"Learned state dynamics exist for {LEARNED_ENVS}, not {env_name!r}")

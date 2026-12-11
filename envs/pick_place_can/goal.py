@@ -16,6 +16,11 @@ DEFAULT_CAMERAS = ("agentview", "robot0_eye_in_hand")
 FALLBACK_SEEDS = (0, 1, 2, 3, 4)
 
 
+# Zero-motion steps with the gripper open after centering the can, so it settles and the
+# cameras show it at rest.
+SETTLE_STEPS = 5
+
+
 def _place(env: CanEnv, goal: np.ndarray | None) -> tuple[CanState, np.ndarray] | None:
     state, episode_goal = env.reset()
     goal = episode_goal if goal is None else np.asarray(goal, dtype=float)
@@ -25,8 +30,24 @@ def _place(env: CanEnv, goal: np.ndarray | None) -> tuple[CanState, np.ndarray] 
         state = env.step(policy(state))
         tracker.update(state)
         if tracker.succeeded:
-            return state, episode_goal
+            return _center(env, goal), episode_goal
     return None
+
+
+def _center(env: CanEnv, goal: np.ndarray) -> CanState:
+    """! Move the released can to the compartment center (setting the simulator state, as for
+    Panda Lift's goal) and let it settle, so the goal image shows the goal position itself
+    rather than wherever the scripted release happened to land inside the compartment."""
+    sim, joint = env._env.sim, env._can.joints[0]
+    qpos = np.array(sim.data.get_joint_qpos(joint))
+    qpos[:2] = goal[:2]
+    sim.data.set_joint_qpos(joint, qpos)
+    sim.data.set_joint_qvel(joint, np.zeros(6))
+    sim.forward()
+    state = None
+    for _ in range(SETTLE_STEPS):
+        state = env.step(np.array([0.0, 0.0, 0.0, -1.0]))
+    return state
 
 
 def goal_state(
@@ -35,7 +56,8 @@ def goal_state(
     image_cameras: tuple[str, ...] = DEFAULT_CAMERAS,
     image_size: int = IMAGE_SIZE,
 ) -> tuple[CanState, np.ndarray]:
-    """! Return (state at the first successful step, episode goal xyz) for this reset seed.
+    """! Return (goal state, episode goal xyz) for this reset seed: the can placed by the
+    scripted policy, then centered in its compartment (see _center).
 
     Raises RuntimeError if the scripted policy does not succeed within one episode.
     """

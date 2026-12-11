@@ -148,7 +148,7 @@ class TestCanDinoState(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         from world_model.dino_state import fit_readout
-        from world_model.latent import get_encoder
+        from world_model.dino_features import get_encoder
 
         encoder = get_encoder(56, 2, pretrained=False, device="cpu")
         ep = collect_episode(51, "scripted", env_name="pick_place_can", cameras=CAMERAS, goal_images=False)

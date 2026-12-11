@@ -1,3 +1,3 @@
-"""! Learned latent world model for MPC (proposal section 3): data collection, and later the
-encoder, latent dynamics, cost head, and latent-space MPPI.
+"""! Learned world model for MPC (proposal section 3): data collection, the DINOv2 encoder,
+the ensemble of dynamics models, and MPPI with the ensemble penalty.
 """
