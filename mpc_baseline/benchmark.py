@@ -2,6 +2,7 @@
 
 import csv
 import json
+import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 from importlib import metadata
@@ -21,6 +22,16 @@ RESET_SEEDS = tuple(range(1000, 1050))
 PLANNER_GROUPS = (0, 1, 2)
 PLANNER_SEED_RULE = "SeedSequence([reset_seed, planner_group]).generate_state(1, dtype=uint64)[0]"
 RECORDED_PACKAGES = ("numpy", "mujoco", "robosuite")
+# Print a progress line after this many episodes of a condition.
+PROGRESS_EVERY = 5
+
+
+def progress_line(name: str, done: int, total: int, elapsed_s: float, successes: int, width: int = 20) -> str:
+    """! For example "nominal [######..............] 45/150  ok 40  12m elapsed, about 28m left"."""
+    filled = round(width * done / total)
+    left = elapsed_s / done * (total - done) if done else 0.0
+    return (f"{name} [{'#' * filled}{'.' * (width - filled)}] {done}/{total}  ok {successes}  "
+            f"{elapsed_s / 60:.0f}m elapsed, about {left / 60:.0f}m left")
 
 
 def planner_seed(reset_seed: int, group: int) -> int:
@@ -45,6 +56,7 @@ def run_condition(
     print(f"{condition.name}: starting {episode_count} episodes", flush=True)
     rows = []
     timings = None
+    start = time.monotonic()
     for group in groups:
         for reset_seed in reset_seeds:
             seed = planner_seed(reset_seed, group)
@@ -68,8 +80,9 @@ def run_condition(
                 "planning_p50_ms": p50_ms,
                 "planning_p95_ms": p95_ms,
             })
-            if len(rows) % 25 == 0 or len(rows) == episode_count:
-                print(f"{condition.name}: {len(rows)}/{episode_count} episodes", flush=True)
+            if len(rows) % PROGRESS_EVERY == 0 or len(rows) == episode_count:
+                print(progress_line(condition.name, len(rows), episode_count, time.monotonic() - start,
+                                    sum(r["success"] for r in rows)), flush=True)
     return rows, timings
 
 
