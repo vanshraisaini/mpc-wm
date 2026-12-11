@@ -1,0 +1,380 @@
+\documentclass[conference,letterpaper]{IEEEtran}
+% Build from submission/ with latexmk -pdf report.tex and IEEEtran installed.
+\usepackage{iftex}
+\ifPDFTeX\else
+    \usepackage{fontspec}
+    \IfFontExistsTF{Times New Roman}
+        {\setmainfont{Times New Roman}}
+        {\IfFontExistsTF{Nimbus Roman}{\setmainfont{Nimbus Roman}}{}}
+\fi
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{cite}
+
+\title{Analytical and Vision-Based Model Predictive Control for Robotic Manipulation}
+\author{\IEEEauthorblockN{Vansh Rai Saini, Shambhavi Singh, and Subhon Ghosh}
+\IEEEauthorblockA{Department of Electrical and Computer Engineering\\
+University of California, San Diego\\
+La Jolla, CA, USA}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We compare analytical model predictive path integral (MPPI) control with a
+vision-based learned world model for a simulated Franka Panda on Panda Lift
+and PickPlaceCan. The analytical controller uses a kinematic model and exact
+simulator object state. The learned controller estimates object position and
+grasp state from two RGB views and predicts motion with an ensemble of three
+neural dynamics models. Both controllers use the same trajectory sampler and
+task objectives. Across 900 matched trials per task, the analytical and learned
+controllers succeed on 798 and 630 Lift trials, respectively, and on 840 and
+0 Can trials. Pooled policy latency at the 95th percentile stays below the
+50\,ms control interval for both controllers. A Can replay shows that the
+learned controller stalls before grasping. The Can readout has a median
+position error of 4.2\,cm near the object, and a small exact-state ablation
+also fails to acquire the can. These results identify perception and contact
+prediction as targets for improving closed-loop reliability.
+\end{abstract}
+
+\begin{IEEEkeywords}
+model predictive control, path integral control, robotic manipulation, visual
+world models
+\end{IEEEkeywords}
+
+\section{Introduction and Background}
+Pick-and-place tasks combine continuous arm motion with discrete grasp and
+release events. Position errors during approach can cause a gripper to close
+beside the object. Once the object is held, moving too low over a bin wall or
+releasing early can spoil the transfer. The controller must anticipate these
+events and update its plan fast enough to respond to new measurements.
+
+Model predictive control searches over a finite action horizon and executes
+its first action before planning again. MPPI samples action sequences and
+updates the plan with a cost-weighted average~\cite{williams2015mppi}. Sampling
+supports binary gripper commands and rollout models with discrete contact
+transitions. We use one MPPI implementation for two robosuite tasks driven by
+MuJoCo~\cite{zhu2020robosuite,todorov2012mujoco}. The analytical baseline uses
+privileged simulator state. The vision-based controller uses frozen DINOv2
+features~\cite{oquab2024dinov2} to estimate the object and an ensemble to
+predict its response to actions. We measure how the replacement affects
+success, final object position, and policy latency under nominal conditions
+and changes to object mass or friction.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/tasks.pdf}
+    \caption{Analytical MPPI at the first successful step of representative
+    nominal rollouts. In Lift the fingers hold the red cube above the table.
+    In PickPlaceCan the gripper has withdrawn from the can in the target
+    compartment. Both examples use reset seed 1000 and planner group 0.}
+    \label{fig:tasks}
+\end{figure}
+
+\section{Methods}
+\subsection{Tasks, State, and Control}
+Fig.~\ref{fig:tasks} shows the two environments. In Panda Lift we raise
+the cube to a center height of 0.10\,m above the tabletop. Success requires
+both finger pads to contact the cube and its center to stay within
+0.02\,m of the target height for ten consecutive control steps. In
+PickPlaceCan the robot moves the can to a prescribed compartment in the
+other bin. Success requires the can center to enter the compartment and the
+end effector to withdraw more than 0.042\,m from the can center.
+The nominal episode lengths are 200 steps for Lift and 400 for Can, with a
+50\,ms control interval in both environments.
+
+The planning state contains end-effector position \(p^e\), object center
+\(p^o\), most recent end-effector displacement \(d\), gripper opening \(w\),
+and two-pad contact indicator \(g\). A command is
+\(u=(u^p,u^g)\), with \(u^p\in[-1,1]^3\) and \(u^g\in\{-1,1\}\).
+The three translation inputs specify world-frame deltas of up to
+0.05\,m per axis for robosuite's operational-space position controller.
+The gripper command selects open (\(-1\)) or close (\(+1\)). The
+end-effector orientation is held fixed during the episode.
+
+\subsection{Analytical Rollout Model}
+We use a first-order motion surrogate. With \(d_j\) expressed as displacement
+per control step, one rollout step predicts
+\begin{equation}
+    \begin{split}
+    d_{j+1} &= \rho_d d_j
+            +(1-\rho_d)\gamma(0.05\,\mathrm{m})u^p_j,\\
+    p^e_{j+1} &= p^e_j+d_{j+1},
+    \end{split}
+    \label{eq:motion}
+\end{equation}
+where \(\rho_d=0.45\) and \(\gamma=0.26\). Each rollout begins with the measured
+displacement. The gain and lag represent the difference between a commanded
+position delta and the displacement realized over one control interval.
+
+While free, the fingers open or close at 0.007\,m per step in total opening,
+clipped to \([0,0.08]\) m. The model captures the object when the opening
+crosses its modeled width on a closing command and the predicted end
+effector lies within 0.015\,m of the object center. The modeled widths are
+0.059\,m for the cube and 0.050\,m for the can. A held object translates with
+the end effector. Release is delayed until the opening exceeds the
+held width by 0.0018\,m for Lift or 0.0013\,m for Can. During a held opening
+command the opening grows by 0.0003\,m per step. A free cube remains at its
+last predicted position. On release, the model sets the can height to the
+resting height at the target. These kinematic transitions provide a fast
+prediction of the key modes of the task.
+
+\subsection{Task Objectives}
+For Lift, the target \(p^\star\) uses the cube's initial horizontal position
+and the target height. The rollout cost is
+\begin{equation}
+    J_{\mathrm{lift}}(U)=\sum_{j=0}^{H-1}\Bigl(
+          \|p^o_{j+1}-p^\star\|^2
+        + \alpha\|p^e_{j+1}-p^o_{j+1}\|^2
+        + \beta\|u_j\|^2\Bigr),
+    \label{eq:lift}
+\end{equation}
+where \(\alpha=1\) and \(\beta=10^{-4}\). The first term rewards moving the
+cube toward the target. The second provides a cost difference between
+approaches before the cube moves.
+
+For Can, squared center error is split into horizontal and vertical terms.
+The height reference is 1.0\,m during transport and switches to the resting
+height within 0.06\,m horizontally of the goal. A penalty on low lateral
+motion while holding the can below 0.95\,m encourages lifting over the
+bin walls. This term weights squared horizontal end-effector displacement
+by 100. While the can is free and away from the target, the objective adds
+squared gripper-to-can distance and weights squared depth below a 0.10\,m
+hover offset by 50. During a rollout, the hover penalty is disabled once
+the gripper is within 0.02\,m horizontally and has opened to at least
+0.07\,m. It stays disabled while the gripper remains aligned.
+
+Releasing the can outside the 0.06\,m placement radius incurs a cost of
+0.05 at each remaining step. The objective charges 0.01 per step until
+the can is free, within the placement radius, and the gripper has
+withdrawn. The action penalty is the same as in~\eqref{eq:lift}.
+
+\subsection{Sampling and Receding-Horizon Update}
+At each step the planner samples \(K=1024\) sequences about a nominal
+sequence of length \(H=14\). Perturbations have temporal correlation 0.85
+and standard deviations of 0.45 on each translation axis and 1.25 on the
+gripper coordinate. One candidate is the unperturbed nominal sequence.
+We clip translation commands and threshold gripper commands by sign
+before rolling out each candidate. For candidate costs \(J_k\), we compute
+\begin{equation}
+    \omega_k =
+        \frac{\exp(-(J_k-J_{\min})/\lambda)}
+        {\sum_{i=1}^{K}\exp(-(J_i-J_{\min})/\lambda)},
+    \qquad \lambda=0.003.
+    \label{eq:weights}
+\end{equation}
+The weighted action \(\sum_k\omega_k u_{k,j}\) is computed at each horizon
+step and projected back to the action domain. We apply the first action,
+then shift the remaining sequence to warm-start the next solve. The
+appended action has zero translation and retains the last gripper command.
+Both controllers restart each solve from the latest state estimate
+(Fig.~\ref{fig:loop}).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/control-loop.pdf}
+    \caption{Shared MPPI feedback loop. Each solve rolls out a
+    0.70\,s horizon and applies one 0.05\,s action.}
+    \label{fig:loop}
+\end{figure}
+
+\subsection{Vision-Based World Model}
+The learned controller initializes the same planning state from two RGB
+views and proprioception. An external agent-view camera and a wrist
+camera each supply an image resized to \(112\times112\). A frozen DINOv2
+ViT-S/14 encodes each image. We average the patch features in a
+\(2\times2\) spatial grid and retain 96 principal components per view.
+A ridge regression on the concatenated image features and proprioception
+predicts \(p^o-p^e\) and a grasp score. At each control step, the controller
+adds the predicted offset to the measured \(p^e\) and thresholds the grasp
+score at 0.5. It obtains gripper position, displacement, and opening from
+proprioception. Before the episode, the same readout estimates the goal
+position from images rendered with the object at the target and the
+corresponding goal proprioception. The task evaluator uses the true
+simulator geometry to score success. The controller uses the image-derived
+object and goal positions in its rollout costs.
+
+Each dynamics member has two 128-unit ReLU layers. It takes the 11 state
+values and four action values, with object position expressed relative to
+the end effector. It predicts increments in end-effector position, object
+position and gripper opening, and a new grasp score. The predicted
+end-effector increment becomes the next displacement \(d\). The model
+propagates the grasp score continuously during rollouts. Where the Can
+objective uses binary contact, it thresholds that score at 0.5.
+
+Let \(J_m(U)\) be the task cost of sequence \(U\) under member \(m\).
+The learned planner evaluates
+\begin{equation}
+    \begin{split}
+    J_{\mathrm{ens}}(U) &= \frac{1}{M}\sum_{m=1}^{M}J_m(U) \\
+    &\quad+ \eta\sum_{j=1}^{H}\sum_{q\in\{e,o\}}
+             \mathrm{tr}\!\left(\mathrm{Cov}_m(p^q_{m,j})\right),
+    \end{split}
+    \label{eq:ensemble}
+\end{equation}
+where \(M=3\), \(\eta=10\), and the covariance uses the population
+normalization across members. The trace sums per-coordinate position
+variances. This penalty favors sequences for which the three rollouts
+agree about arm and object motion. The ensemble score goes into
+the same update in~\eqref{eq:weights}.
+
+\subsection{Data Collection and Training}
+We trained the comparison checkpoints for each task from fresh
+simulation data using the same implementation snapshot (revision
+101e7997). The state dataset has 300 episodes per task and
+the image dataset has 84. Both mix random, scripted, noisy scripted,
+and offset-grasp rollouts. Offsets produce successful and missed grasps
+with varied approach geometry. Every tenth episode goes to validation,
+yielding 270/30 training/validation episodes for dynamics and 75/9
+for vision. We fit the PCA bases and the readout on the training split
+and use simulator object and contact labels for supervision.
+
+The three dynamics members share the training data and use training
+seeds 0, 1, and 2. Adam runs for 30 epochs with learning rate
+\(10^{-3}\). The rollout training length increases from one to five
+steps. Starting from a recorded state, each member feeds its predicted
+state back into the next step under recorded actions. The loss averages
+squared prediction error in end-effector position, object position,
+opening, and grasp state across rollout steps. It scales each term by
+the inverse squared standard deviation of the corresponding one-step
+training target. We select each member by the lowest five-step validation
+loss after reaching the full training horizon. MPPI uses the learned
+models over the same 14-step horizon as the analytical controller.
+
+\section{Results}
+% Primary experiment: results/method2-comparison.FRQdnL/fresh-comparison.json.
+% Archived Lift ablations: results/ensemble-trial.kEqea4/paired-summary.json.
+% Grasp-focused pilot: results/world-model/grasp-pilot.CvrJec/pilot-summary.json.
+\subsection{Evaluation Protocol}
+For each task we evaluate one nominal condition, mass scales of \(0.5\),
+\(2\), and \(4\), and geom friction scales of \(0.5\) and \(2\).
+We change the simulator object properties and hold the controller settings
+and checkpoints fixed. For each condition we use reset seeds 1000--1049
+and three planner random number streams per reset. Each controller sees the
+same reset and planner seed in a pair. The streams vary planning noise and
+use the same trained ensemble throughout. This gives 150 pairs per condition
+and 900 per task. Success is recorded as soon as the task criterion is met.
+The controller runs for the full episode and final distance is measured at
+the last step. The experiments use robosuite 1.5.2 and MuJoCo 3.3.1.
+
+\begin{table}[t]
+    \centering
+    \caption{Matched success counts by condition. Each per-condition count
+    is out of 150 trials. Overall counts are out of 900.}
+    \label{tab:robustness}
+    \small
+    \setlength{\tabcolsep}{3.5pt}
+    \begin{tabular}{lrrrr}
+        \toprule
+        & \multicolumn{2}{c}{Panda Lift} & \multicolumn{2}{c}{PickPlaceCan}\\
+        \cmidrule(lr){2-3}\cmidrule(lr){4-5}
+        Condition & Analyt. & Learned & Analyt. & Learned\\
+        \midrule
+        Nominal & 136 & 109 & 143 & 0\\
+        Mass \(0.5\times\) & 135 & 97 & 138 & 0\\
+        Mass \(2\times\) & 136 & 102 & 143 & 0\\
+        Mass \(4\times\) & 122 & 103 & 140 & 0\\
+        Friction \(0.5\times\) & 136 & 109 & 140 & 0\\
+        Friction \(2\times\) & 133 & 110 & 136 & 0\\
+        \midrule
+        Overall & 798 & 630 & 840 & 0\\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{Closed-Loop Performance}
+The analytical controller succeeds on 88.7\% of Lift trials and 93.3\%
+of Can trials. The learned controller succeeds on 70.0\% of Lift trials
+and records zero Can successes. The analytical Lift controller succeeds
+alone on 253 matched pairs and the learned controller succeeds alone on
+85. On Can, all 840 successful pairs come from the analytical controller.
+Table~\ref{tab:robustness} shows that the analytical Lift controller
+has its fewest successes at four times nominal mass, while the
+learned controller fails on Can under every condition.
+
+Mean final distances to the goal are 1.52\,cm for analytical and
+4.52\,cm for learned control on Lift. On Can they are 7.62 and
+68.62\,cm, respectively. A successful Can placement can leave the object
+several centimeters from the compartment center. Final distance measures
+placement precision alongside the binary completion criterion.
+
+Pooled 95th-percentile policy times are 3.11 and 35.07\,ms for analytical
+and learned control on Lift and 2.89 and 37.10\,ms on Can. The comparison
+runs on an AMD Ryzen 7 7800X3D host and uses an NVIDIA GeForce RTX 5070 Ti
+for learned image encoding. The timer brackets policy calls and excludes
+simulation stepping. For the vision-based controller it includes encoding,
+readout, and ensemble planning. The 95th percentiles fall within the 50\,ms
+control period. End-to-end execution also includes image capture and
+simulation time.
+
+\subsection{Ablations and Failure Analysis}
+On 12 nominal Lift pairs, the learned dynamics initialized from exact
+state succeed in 11 trials without the disagreement term and in all 12
+with it. The camera-initialized model succeeds in 5 and 7 trials under
+the same two weights. In this pilot, the disagreement term improves both
+configurations. The controller with exact-state initialization retains
+the higher success count.
+
+The earlier \emph{wm} prototype learns a joint encoder for one fixed
+\(84\times84\) RGB view and 16 proprioceptive inputs. It trains a
+multi-step latent transition model, an image reconstruction decoder, and
+a goal-conditioned cost head. Its MPPI cost combines predicted task cost,
+latent distance to the encoded goal, and action cost. In an archived Lift
+benchmark this controller achieves 43/900 successes against its
+then-current analytical reference of 401/900. A subsequent held-out
+grasp-focused data pilot achieves 0/50 successes, compared with 1/50 for
+the frozen latent checkpoint. The full matched comparison in
+Table~\ref{tab:robustness} uses the DINOv2 readout and physical-state
+ensemble.
+
+On Can reset seed 1000 and planner group 0, the learned controller's
+end effector stays at least 9.66\,cm from the true can center throughout
+the episode. Its gripper never grasps the object. The matched analytical
+rollout grasps at step 27 and completes the transfer. Validation near the
+object, defined as a true end-effector distance under 10\,cm, shows median
+readout errors of 1.1\,cm on Lift and 4.2\,cm on Can. The goal reconstruction
+medians are 1.0 and 3.5\,cm, respectively. The Can approach has a 2\,cm
+horizontal alignment threshold for descent, so errors of several
+centimeters can disrupt pregrasp alignment.
+
+In a three-pair nominal Can diagnostic, the learned dynamics initialized
+from exact state succeed on 0/3 trials at either disagreement weight 0 or
+10. The matched analytical controller succeeds on 3/3. Failure with
+exact state implicates the learned rollout. A one-step
+validation check finds that each Can dynamics member misses all 35
+transitions into a grasp despite roughly 99.4\% overall grasp
+classification accuracy across 12,000 steps. The small fraction of grasp
+onsets makes overall accuracy insensitive to those misses. This test
+measures whether the next-step score crosses 0.5 at contact onset. The
+Lift models likewise miss exact onset in this diagnostic. Measuring the
+effect on closed-loop behavior requires a targeted intervention.
+
+\section{Discussion and Conclusion}
+The analytical reference completes most trials on both tasks. Its
+kinematic rollout omits contact forces, slip, and inertia. The largest
+Lift degradation occurs at four times nominal cube mass, consistent
+with the limits of a fixed surrogate. The friction tests scale the
+object's geom parameters, while effective contact friction also depends
+on the other geom and MuJoCo's combination rule. The experiments leave
+scene geometry fixed, and the Can clearance cost encodes knowledge of
+the bin walls.
+
+% Balance the columns of the final page. Revisit after substantial edits.
+\newpage
+The vision-based world model demonstrates repeatable lifting from RGB and
+proprioception with the same sampler and task costs. On Can it fails at
+a substantially earlier stage than transport or release in the traced
+episode. Its readout is less precise on Can, and the exact-state diagnostic
+shows that improving positioning alone may leave a dynamics limitation.
+The two controllers differ in both initial state and dynamics. A larger
+exact-state ablation and event-stratified evaluation of grasp onset and
+release would measure their separate effects. The current
+experiments assess simulation, where goal images and labeled training
+states are available. Extending the comparison to real sensing and
+different bin geometries remains future work.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
