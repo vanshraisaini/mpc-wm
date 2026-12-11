@@ -9,8 +9,11 @@
 # The trained models are in the repository (results/panda_lift/models/ms60*.npz and
 # dino_state60_avg/), so steps 1-3 are skipped unless you delete them.
 #
-# Run from the repository root (on a Mac, keep it awake and the lid open):
-#     caffeinate -i bash scripts/lift_method2.sh 2>&1 | tee results/lift_method2.log
+# Run from the repository root, on macOS or Linux:
+#     bash scripts/lift_method2.sh 2>&1 | tee results/lift_method2.log
+# scripts/platform.sh detects the OS, picks Python and the MuJoCo renderer, and keeps the
+# machine from sleeping (caffeinate on macOS, systemd-inhibit on Linux). On a laptop, keep
+# the lid open. Override with PYTHON=..., MUJOCO_GL=..., KEEP_AWAKE=0.
 #
 # Steps, each skipped when its output exists, so the script can be stopped and restarted:
 #   1. record 750 episodes x 200 steps, once state only and once with both cameras
@@ -20,8 +23,7 @@
 #      groups, all 6 conditions (900 episodes each)
 set -euo pipefail
 
-export OPENBLAS_NUM_THREADS=1
-export MUJOCO_GL="${MUJOCO_GL:-$([ "$(uname)" = Darwin ] && echo cgl || echo egl)}"
+source "$(dirname "${BASH_SOURCE[0]}")/platform.sh" "$@"
 WORKERS="${WORKERS:-3}"
 PENALTY="${PENALTY:-30}"
 ENV=panda_lift
@@ -35,7 +37,7 @@ collect() {
     local output=$1; shift
     if [ -f "$output" ]; then stamp "skip $output (exists)"; return; fi
     stamp "collect $output"
-    python -m scripts.collect_data --env $ENV --workers 4 --output "$output" "$@"
+    "$PYTHON" -m scripts.collect_data --env $ENV --workers 4 --output "$output" "$@"
 }
 
 bench() {
@@ -43,7 +45,7 @@ bench() {
     local out="results/$ENV/$name"
     if [ -f "$out/summary.json" ]; then stamp "skip $out (done)"; return; fi
     stamp "benchmark $out"
-    python -m scripts.benchmark --env $ENV --workers "$WORKERS" --output-dir "$out" "$@"
+    "$PYTHON" -m scripts.benchmark --env $ENV --workers "$WORKERS" --output-dir "$out" "$@"
 }
 
 # 1. Data: random, scripted and noisy scripted (seeds 0-449), then off-center grasps that
@@ -62,7 +64,7 @@ fi
 # 2. Three dynamics models, 60 epochs each; ms60.npz holds all three for the ensemble penalty.
 if [ -f "$MODELS/ms60.npz" ]; then stamp "skip $MODELS/ms60.npz (done)"; else
     stamp "train dynamics models (seeds 0 1 2, 60 epochs)"
-    python -m scripts.train_state_dynamics --trainer multistep \
+    "$PYTHON" -m scripts.train_state_dynamics --trainer multistep \
         --data "$DATA/lift_state.h5" "$DATA/lift_state_offset.h5" \
         --seeds 0 1 2 --epochs 60 --output "$MODELS/ms60.npz"
 fi
@@ -70,7 +72,7 @@ fi
 # 3. DINOv2 features (encoded on the first run, cached in dino_wm/) and the linear encoder head.
 if [ -f "$READOUT/readout.npz" ]; then stamp "skip encoder head (done)"; else
     stamp "encode images and fit the encoder head"
-    python -m scripts.train_dino_readout --features "$MODELS/dino_wm" \
+    "$PYTHON" -m scripts.train_dino_readout --features "$MODELS/dino_wm" \
         --data "$DATA/lift_images.h5" "$DATA/lift_images_offset.h5" \
         --dynamics "$MODELS/ms60.npz" --output "$READOUT"
 fi
@@ -79,7 +81,7 @@ fi
 bench bench_full_analytical
 bench bench_full_dino_state60_avg --model-path "$READOUT" --uncertainty-weight "$PENALTY"
 
-python -m scripts.summarize_benchmarks \
+"$PYTHON" -m scripts.summarize_benchmarks \
     "baseline (true state, analytical)=results/$ENV/bench_full_analytical" \
     "method 2 (pixels, 3 dynamics models, ensemble penalty $PENALTY)=results/$ENV/bench_full_dino_state60_avg"
 stamp "done"

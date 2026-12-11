@@ -12,8 +12,11 @@
 #     effector is within 5 cm of it, and the goal image shows the can at the center of its
 #     compartment (envs/pick_place_can/goal.py). Both are built in, not flags.
 #
-# Run from the repository root (on a Mac, keep it awake and the lid open):
-#     caffeinate -i bash scripts/pick_can_method2.sh 2>&1 | tee results/pick_can_method2.log
+# Run from the repository root, on macOS or Linux:
+#     bash scripts/pick_can_method2.sh 2>&1 | tee results/pick_can_method2.log
+# scripts/platform.sh detects the OS, picks Python and the MuJoCo renderer, and keeps the
+# machine from sleeping (caffeinate on macOS, systemd-inhibit on Linux). On a laptop, keep
+# the lid open. Override with PYTHON=..., MUJOCO_GL=..., KEEP_AWAKE=0.
 #
 # Steps, each skipped when its output exists, so the script can be stopped and restarted:
 #   1. record 750 episodes x 400 steps, once state only and once with both cameras
@@ -24,15 +27,14 @@
 #      groups, all 6 conditions (900 episodes each)
 set -euo pipefail
 
-export OPENBLAS_NUM_THREADS=1
-export MUJOCO_GL="${MUJOCO_GL:-$([ "$(uname)" = Darwin ] && echo cgl || echo egl)}"
+source "$(dirname "${BASH_SOURCE[0]}")/platform.sh" "$@"
 WORKERS="${WORKERS:-3}"
 PENALTY="${PENALTY:-30}"
 KWARGS=(smooth=0.7 align_radius=0.01)
-READOUT="$MODELS/dino_state60_mlp"
 ENV=pick_place_can
 DATA=results/$ENV/data
 MODELS=results/$ENV/models
+READOUT="$MODELS/dino_state60_mlp"
 
 stamp() { echo "[$(date '+%H:%M')] $*"; }
 
@@ -40,7 +42,7 @@ collect() {
     local output=$1; shift
     if [ -f "$output" ]; then stamp "skip $output (exists)"; return; fi
     stamp "collect $output"
-    python -m scripts.collect_data --env $ENV --workers 4 --output "$output" "$@"
+    "$PYTHON" -m scripts.collect_data --env $ENV --workers 4 --output "$output" "$@"
 }
 
 bench() {
@@ -48,7 +50,7 @@ bench() {
     local out="results/$ENV/$name"
     if [ -f "$out/summary.json" ]; then stamp "skip $out (done)"; return; fi
     stamp "benchmark $out"
-    python -m scripts.benchmark --env $ENV --workers "$WORKERS" --output-dir "$out" "$@"
+    "$PYTHON" -m scripts.benchmark --env $ENV --workers "$WORKERS" --output-dir "$out" "$@"
 }
 
 # 1. Data: random, scripted and noisy scripted (seeds 0-449), then off-center grasps with
@@ -63,7 +65,7 @@ collect "$DATA/can_images_offset.h5" --policies offset_grasp --episodes 300 --se
 # 2. Three predictors, 60 epochs each; ms60.npz holds all three for the ensemble penalty.
 if [ -f "$MODELS/ms60.npz" ]; then stamp "skip $MODELS/ms60.npz (done)"; else
     stamp "train predictors (seeds 0 1 2, 60 epochs)"
-    python -m scripts.train_state_dynamics --trainer multistep \
+    "$PYTHON" -m scripts.train_state_dynamics --trainer multistep \
         --data "$DATA/can_state.h5" "$DATA/can_state_offset.h5" \
         --seeds 0 1 2 --epochs 60 --output "$MODELS/ms60.npz"
 fi
@@ -71,7 +73,7 @@ fi
 # 3. DINOv2 features (encoded on the first run) and the encoder head.
 if [ -f "$READOUT/readout.npz" ]; then stamp "skip encoder head (done)"; else
     stamp "encode images and fit the encoder head"
-    python -m scripts.train_dino_readout --features "$MODELS/dino_features" --head mlp \
+    "$PYTHON" -m scripts.train_dino_readout --features "$MODELS/dino_features" --head mlp \
         --data "$DATA/can_images.h5" "$DATA/can_images_offset.h5" \
         --dynamics "$MODELS/ms60.npz" --output "$READOUT"
 fi
@@ -79,7 +81,7 @@ fi
 # 4. Quick check on new starting spots (not training, not eval), with videos.
 if [ -d "results/$ENV/videos_check" ]; then stamp "skip quick check (done)"; else
     stamp "quick check: 3 episodes with videos"
-    python -m scripts.evaluate --env $ENV --policy mppi --episodes 3 --seed 800 \
+    "$PYTHON" -m scripts.evaluate --env $ENV --policy mppi --episodes 3 --seed 800 \
         --model-path "$READOUT" --uncertainty-weight "$PENALTY" --model-kwarg "${KWARGS[@]}" \
         --video-dir "results/$ENV/videos_check"
 fi
@@ -88,8 +90,8 @@ fi
 bench bench_full_analytical
 bench bench_full_dino_state60_mlp --model-path "$READOUT" --uncertainty-weight "$PENALTY" --model-kwarg "${KWARGS[@]}"
 
-python -m scripts.failure_breakdown "results/$ENV/bench_full_dino_state60_mlp"
-python -m scripts.summarize_benchmarks \
+"$PYTHON" -m scripts.failure_breakdown "results/$ENV/bench_full_dino_state60_mlp"
+"$PYTHON" -m scripts.summarize_benchmarks \
     "baseline (true state, analytical)=results/$ENV/bench_full_analytical" \
     "method 2 (pixels, 3 dynamics models, ensemble penalty $PENALTY)=results/$ENV/bench_full_dino_state60_mlp"
 stamp "done"

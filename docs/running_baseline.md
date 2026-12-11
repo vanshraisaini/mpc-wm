@@ -230,8 +230,8 @@ touched), and the goal image shows the can settled at the center of its compartm
 ```bash
 pip install torch timm h5py scikit-learn
 # Everything, each step skipped when its output exists (the Lift models are in the repo)
-caffeinate -i bash scripts/lift_method2.sh 2>&1 | tee results/lift_method2.log
-caffeinate -i bash scripts/pick_can_method2.sh 2>&1 | tee results/pick_can_method2.log
+bash scripts/lift_method2.sh 2>&1 | tee results/lift_method2.log
+bash scripts/pick_can_method2.sh 2>&1 | tee results/pick_can_method2.log
 
 # A few episodes with videos
 OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env panda_lift --policy mppi --episodes 3 \
@@ -242,9 +242,20 @@ OPENBLAS_NUM_THREADS=1 python -m scripts.evaluate --env pick_place_can --policy 
   --model-kwarg smooth=0.7 align_radius=0.01 --video-dir results/pick_place_can/videos_method2
 ```
 
-On a Mac set `MUJOCO_GL=cgl` and `OPENBLAS_NUM_THREADS=1` (the scripts do), or the
-benchmark workers hang. DINOv2 runs on the Apple GPU when available; policy time is about
-185 ms median, so method 2 does not meet the 50 ms control period.
+The scripts run on macOS and Linux. `scripts/platform.sh` detects which one and sets:
+
+| | macOS | Linux |
+|---|---|---|
+| `MUJOCO_GL` (offscreen rendering) | `cgl` | `egl` (`osmesa` if libEGL is missing) |
+| keeps the machine awake with | `caffeinate` | `systemd-inhibit` |
+| DINOv2 and training device | Apple GPU | NVIDIA GPU (CUDA), else CPU |
+
+It also sets `OPENBLAS_NUM_THREADS=1`, without which the benchmark workers hang. Python
+comes from the active virtualenv, else `python`, else `python3`. Override any of these, for
+example `PYTHON=/path/to/venv/bin/python MUJOCO_GL=osmesa KEEP_AWAKE=0 bash scripts/lift_method2.sh`.
+When running the Python commands directly, set `MUJOCO_GL` and `OPENBLAS_NUM_THREADS`
+yourself. Policy time is about 185 ms median on an Apple GPU, so method 2 does not meet
+the 50 ms control period.
 
 ### Ablations and analysis
 
