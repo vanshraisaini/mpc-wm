@@ -1,0 +1,80 @@
+[
+  {
+    "condition": "nominal",
+    "episodes": 150,
+    "successes": 132,
+    "success_rate": 0.88,
+    "mean_final_distance": 0.022271867420668345,
+    "planning_calls": 30000,
+    "planning_p50_ms": 182.66958299500402,
+    "planning_p95_ms": 213.71169519770774,
+    "control_period_ms": 50.0,
+    "planning_p95_within_control_period": false,
+    "planning_calls_over_control_period": 30000
+  },
+  {
+    "condition": "mass_0.5x",
+    "episodes": 150,
+    "successes": 127,
+    "success_rate": 0.8466666666666667,
+    "mean_final_distance": 0.023406373445954077,
+    "planning_calls": 30000,
+    "planning_p50_ms": 182.40143750153948,
+    "planning_p95_ms": 212.27575385637465,
+    "control_period_ms": 50.0,
+    "planning_p95_within_control_period": false,
+    "planning_calls_over_control_period": 30000
+  },
+  {
+    "condition": "mass_2x",
+    "episodes": 150,
+    "successes": 128,
+    "success_rate": 0.8533333333333334,
+    "mean_final_distance": 0.02118003596690692,
+    "planning_calls": 30000,
+    "planning_p50_ms": 183.01308350055479,
+    "planning_p95_ms": 215.68925799365388,
+    "control_period_ms": 50.0,
+    "planning_p95_within_control_period": false,
+    "planning_calls_over_control_period": 30000
+  },
+  {
+    "condition": "mass_4x",
+    "episodes": 150,
+    "successes": 133,
+    "success_rate": 0.8866666666666667,
+    "mean_final_distance": 0.01631965498693172,
+    "planning_calls": 30000,
+    "planning_p50_ms": 183.83262449788162,
+    "planning_p95_ms": 211.3696851025452,
+    "control_period_ms": 50.0,
+    "planning_p95_within_control_period": false,
+    "planning_calls_over_control_period": 30000
+  },
+  {
+    "condition": "friction_0.5x",
+    "episodes": 150,
+    "successes": 132,
+    "success_rate": 0.88,
+    "mean_final_distance": 0.022271867420668345,
+    "planning_calls": 30000,
+    "planning_p50_ms": 184.3594164965907,
+    "planning_p95_ms": 212.9552312508167,
+    "control_period_ms": 50.0,
+    "planning_p95_within_control_period": false,
+    "planning_calls_over_control_period": 30000
+  },
+  {
+    "condition": "friction_2x",
+    "episodes": 150,
+    "successes": 137,
+    "success_rate": 0.9133333333333333,
+    "mean_final_distance": 0.02234905897554609,
+    "planning_calls": 30000,
+    "planning_p50_ms": 184.439916498377,
+    "planning_p95_ms": 213.64348785937182,
+    "control_period_ms": 50.0,
+    "planning_p95_within_control_period": false,
+    "planning_calls_over_control_period": 30000
+  }
+]

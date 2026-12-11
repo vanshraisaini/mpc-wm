@@ -2,6 +2,7 @@
 
 import csv
 import json
+import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 from importlib import metadata
@@ -21,6 +22,16 @@ RESET_SEEDS = tuple(range(1000, 1050))
 PLANNER_GROUPS = (0, 1, 2)
 PLANNER_SEED_RULE = "SeedSequence([reset_seed, planner_group]).generate_state(1, dtype=uint64)[0]"
 RECORDED_PACKAGES = ("numpy", "mujoco", "robosuite")
+# Print a progress line after this many episodes of a condition.
+PROGRESS_EVERY = 5
+
+
+def progress_line(name: str, done: int, total: int, elapsed_s: float, successes: int, width: int = 20) -> str:
+    """! For example "nominal [######..............] 45/150  ok 40  12m elapsed, about 28m left"."""
+    filled = round(width * done / total)
+    left = elapsed_s / done * (total - done) if done else 0.0
+    return (f"{name} [{'#' * filled}{'.' * (width - filled)}] {done}/{total}  ok {successes}  "
+            f"{elapsed_s / 60:.0f}m elapsed, about {left / 60:.0f}m left")
 
 
 def planner_seed(reset_seed: int, group: int) -> int:
@@ -30,19 +41,26 @@ def planner_seed(reset_seed: int, group: int) -> int:
 
 
 def run_condition(
-    env_name: str, condition: Condition, reset_seeds: tuple[int, ...], groups: tuple[int, ...]
+    env_name: str,
+    condition: Condition,
+    reset_seeds: tuple[int, ...],
+    groups: tuple[int, ...],
+    model_path: str | None = None,
+    uncertainty_weight: float | None = None,
+    model_kwargs: dict | None = None,
 ) -> tuple[list[dict], np.ndarray]:
     """! Run every (planner group, reset seed) pair in fresh environments for one condition."""
     spec = get_spec(env_name)
-    setup = get_mpc_setup(env_name)
+    setup = get_mpc_setup(env_name, model_path, uncertainty_weight, model_kwargs)
     episode_count = len(reset_seeds) * len(groups)
     print(f"{condition.name}: starting {episode_count} episodes", flush=True)
     rows = []
     timings = None
+    start = time.monotonic()
     for group in groups:
         for reset_seed in reset_seeds:
             seed = planner_seed(reset_seed, group)
-            env = spec.make_env(reset_seed, **condition.env_kwargs)
+            env = spec.make_env(reset_seed, **condition.env_kwargs, **setup.env_kwargs)
             try:
                 result = run_episode(env, mppi_policy(setup, planner_seed=seed))
             finally:
@@ -62,8 +80,9 @@ def run_condition(
                 "planning_p50_ms": p50_ms,
                 "planning_p95_ms": p95_ms,
             })
-            if len(rows) % 25 == 0 or len(rows) == episode_count:
-                print(f"{condition.name}: {len(rows)}/{episode_count} episodes", flush=True)
+            if len(rows) % PROGRESS_EVERY == 0 or len(rows) == episode_count:
+                print(progress_line(condition.name, len(rows), episode_count, time.monotonic() - start,
+                                    sum(r["success"] for r in rows)), flush=True)
     return rows, timings
 
 
@@ -103,13 +122,22 @@ def run_benchmark(
     reset_seeds: tuple[int, ...] = RESET_SEEDS,
     groups: tuple[int, ...] = PLANNER_GROUPS,
     workers: int = 1,
+    model_path: str | None = None,
+    conditions: tuple[str, ...] | None = None,
+    uncertainty_weight: float | None = None,
+    model_kwargs: dict | None = None,
 ) -> list[dict]:
-    """! Run all conditions, write episodes.csv, planning_times.npz, summary.json, config.json."""
+    """! Run all conditions, write episodes.csv, planning_times.npz, summary.json, config.json.
+
+    model_path plans through a learned dynamics model or ensemble, with uncertainty_weight
+    as its disagreement penalty; conditions limits the run to the named conditions.
+    """
     spec = get_spec(env_name)
-    setup = get_mpc_setup(env_name)
+    setup = get_mpc_setup(env_name, model_path, uncertainty_weight, model_kwargs)
+    selected = tuple(c for c in spec.conditions if conditions is None or c.name in conditions)
     diagnostics = {}
     if spec.diagnose is not None:
-        for condition in spec.conditions:
+        for condition in selected:
             print(f"{condition.name}: running diagnostics", flush=True)
             diagnostics[condition.name] = spec.diagnose(condition, reset_seeds[0])
 
@@ -128,15 +156,21 @@ def run_benchmark(
         "planner_seed_rule": PLANNER_SEED_RULE,
         "workers": workers,
         "versions": _versions(),
-        "conditions": [asdict(condition) for condition in spec.conditions],
+        "model_path": model_path,
+        "model_kwargs_overrides": model_kwargs or {},
+        "conditions": [asdict(condition) for condition in selected],
         "diagnostics": diagnostics,
     }
     if workers == 1:
-        results = [run_condition(env_name, c, reset_seeds, groups) for c in spec.conditions]
+        results = [
+            run_condition(env_name, c, reset_seeds, groups, model_path, uncertainty_weight, model_kwargs)
+            for c in selected
+        ]
     else:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(
-                run_condition, repeat(env_name), spec.conditions, repeat(reset_seeds), repeat(groups)
+                run_condition, repeat(env_name), selected, repeat(reset_seeds), repeat(groups),
+                repeat(model_path), repeat(uncertainty_weight), repeat(model_kwargs),
             ))
 
     output_dir.mkdir(parents=True, exist_ok=True)

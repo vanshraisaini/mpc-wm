@@ -43,6 +43,11 @@ class LiftState:
     images: dict[str, np.ndarray] | None = field(default=None, compare=False)
     proprio: np.ndarray | None = field(default=None, compare=False)
 
+    @property
+    def obj_pos(self) -> np.ndarray:
+        """! The manipulated object's position, under the name shared with CanState."""
+        return self.cube_pos
+
     def as_array(self) -> np.ndarray:
         """! [ee_pos(3), cube_pos(3), gripper_opening, grasped, ee_vel(3)] as float64."""
         return np.concatenate([

@@ -13,7 +13,7 @@ import numpy as np
 from envs import env_names, get_spec
 from envs.policies import random_policy, scripted_policy
 from envs.rollout import run_episode
-from mpc_baseline.models import get_mpc_setup, mpc_env_names
+from mpc_baseline.models import get_mpc_setup, mpc_env_names, parse_model_kwargs
 from mpc_baseline.policy import mppi_policy
 
 POLICY_NAMES = ("random", "scripted", "mppi")
@@ -30,6 +30,14 @@ def main() -> None:
     )
     parser.add_argument("--video-dir", type=Path, help="Save one MP4 per episode to this directory.")
     parser.add_argument("--camera", help="Camera for MP4 export (default: the env's first camera).")
+    parser.add_argument(
+        "--model-path", type=Path, help="With --policy mppi, plan with this learned dynamics model."
+    )
+    parser.add_argument("--uncertainty-weight", type=float, help="Ensemble disagreement penalty.")
+    parser.add_argument(
+        "--model-kwarg", nargs="+", default=[], metavar="NAME=VALUE",
+        help="Override cost model settings, for example goal_weight=0.3 cost_weight=1.",
+    )
     args = parser.parse_args()
     if args.episodes < 1:
         parser.error("--episodes must be positive")
@@ -48,7 +56,13 @@ def main() -> None:
 
         args.video_dir.mkdir(parents=True, exist_ok=True)
 
-    env = spec.make_env(args.seed, offscreen=args.video_dir is not None)
+    setup = None
+    if args.policy == "mppi":
+        setup = get_mpc_setup(
+            args.env, args.model_path, args.uncertainty_weight, parse_model_kwargs(parser, args.model_kwarg)
+        )
+    env_kwargs = {} if setup is None else dict(setup.env_kwargs)
+    env = spec.make_env(args.seed, offscreen=args.video_dir is not None, **env_kwargs)
     camera = args.camera or env.cameras[0]
     if camera not in env.cameras:
         env.close()
@@ -59,7 +73,7 @@ def main() -> None:
         for episode in range(1, args.episodes + 1):
             planner_seed = args.planner_seed + episode - 1
             if args.policy == "mppi":
-                make_policy = mppi_policy(get_mpc_setup(args.env), planner_seed=planner_seed)
+                make_policy = mppi_policy(setup, planner_seed=planner_seed)
             elif args.policy == "scripted":
                 make_policy = scripted_policy(spec)
             else:
