@@ -26,9 +26,12 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/platform.sh" "$@"
 WORKERS="${WORKERS:-3}"
 PENALTY="${PENALTY:-30}"
+# Where data, models and benchmarks go; set RESULTS=results/linux to train from scratch
+# without touching the models committed under results/.
+RESULTS="${RESULTS:-results}"
 ENV=panda_lift
-DATA=results/$ENV/data
-MODELS=results/$ENV/models
+DATA=$RESULTS/$ENV/data
+MODELS=$RESULTS/$ENV/models
 READOUT="$MODELS/dino_state60_avg"
 
 stamp() { echo "[$(date '+%H:%M')] $*"; }
@@ -42,7 +45,7 @@ collect() {
 
 bench() {
     local name=$1; shift
-    local out="results/$ENV/$name"
+    local out="$RESULTS/$ENV/$name"
     if [ -f "$out/summary.json" ]; then stamp "skip $out (done)"; return; fi
     stamp "benchmark $out"
     "$PYTHON" -m scripts.benchmark --env $ENV --workers "$WORKERS" --output-dir "$out" "$@"
@@ -82,6 +85,6 @@ bench bench_full_analytical
 bench bench_full_dino_state60_avg --model-path "$READOUT" --uncertainty-weight "$PENALTY"
 
 "$PYTHON" -m scripts.summarize_benchmarks \
-    "baseline (true state, analytical)=results/$ENV/bench_full_analytical" \
-    "method 2 (pixels, 3 dynamics models, ensemble penalty $PENALTY)=results/$ENV/bench_full_dino_state60_avg"
+    "baseline (true state, analytical)=$RESULTS/$ENV/bench_full_analytical" \
+    "method 2 (pixels, 3 dynamics models, ensemble penalty $PENALTY)=$RESULTS/$ENV/bench_full_dino_state60_avg"
 stamp "done"

@@ -30,10 +30,13 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/platform.sh" "$@"
 WORKERS="${WORKERS:-3}"
 PENALTY="${PENALTY:-30}"
+# Where data, models and benchmarks go; set RESULTS=results/linux to train from scratch
+# without touching the models committed under results/.
+RESULTS="${RESULTS:-results}"
 KWARGS=(smooth=0.7 align_radius=0.01)
 ENV=pick_place_can
-DATA=results/$ENV/data
-MODELS=results/$ENV/models
+DATA=$RESULTS/$ENV/data
+MODELS=$RESULTS/$ENV/models
 READOUT="$MODELS/dino_state60_mlp"
 
 stamp() { echo "[$(date '+%H:%M')] $*"; }
@@ -47,7 +50,7 @@ collect() {
 
 bench() {
     local name=$1; shift
-    local out="results/$ENV/$name"
+    local out="$RESULTS/$ENV/$name"
     if [ -f "$out/summary.json" ]; then stamp "skip $out (done)"; return; fi
     stamp "benchmark $out"
     "$PYTHON" -m scripts.benchmark --env $ENV --workers "$WORKERS" --output-dir "$out" "$@"
@@ -79,19 +82,19 @@ if [ -f "$READOUT/readout.npz" ]; then stamp "skip encoder head (done)"; else
 fi
 
 # 4. Quick check on new starting spots (not training, not eval), with videos.
-if [ -d "results/$ENV/videos_check" ]; then stamp "skip quick check (done)"; else
+if [ -d "$RESULTS/$ENV/videos_check" ]; then stamp "skip quick check (done)"; else
     stamp "quick check: 3 episodes with videos"
     "$PYTHON" -m scripts.evaluate --env $ENV --policy mppi --episodes 3 --seed 800 \
         --model-path "$READOUT" --uncertainty-weight "$PENALTY" --model-kwarg "${KWARGS[@]}" \
-        --video-dir "results/$ENV/videos_check"
+        --video-dir "$RESULTS/$ENV/videos_check"
 fi
 
 # 5. Benchmarks: 50 eval seeds x 3 planner groups x 6 conditions.
 bench bench_full_analytical
 bench bench_full_dino_state60_mlp --model-path "$READOUT" --uncertainty-weight "$PENALTY" --model-kwarg "${KWARGS[@]}"
 
-"$PYTHON" -m scripts.failure_breakdown "results/$ENV/bench_full_dino_state60_mlp"
+"$PYTHON" -m scripts.failure_breakdown "$RESULTS/$ENV/bench_full_dino_state60_mlp"
 "$PYTHON" -m scripts.summarize_benchmarks \
-    "baseline (true state, analytical)=results/$ENV/bench_full_analytical" \
-    "method 2 (pixels, 3 dynamics models, ensemble penalty $PENALTY)=results/$ENV/bench_full_dino_state60_mlp"
+    "baseline (true state, analytical)=$RESULTS/$ENV/bench_full_analytical" \
+    "method 2 (pixels, 3 dynamics models, ensemble penalty $PENALTY)=$RESULTS/$ENV/bench_full_dino_state60_mlp"
 stamp "done"
